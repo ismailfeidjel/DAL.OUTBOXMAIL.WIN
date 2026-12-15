@@ -236,8 +236,9 @@ def create_mail(v, pages, writer=None):
         with db() as c:
             cur = c.execute(
                 """INSERT INTO mail(year,seq,received_date,scan_date,sender_id,dept_id,
-                   subject,importance,ref_no,ref_date,pages,rel_path,notes)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   subject,importance,ref_no,ref_date,pages,rel_path,notes,
+                   ocr_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",
                 (year, seq, v["received_date"],
                  datetime.now().strftime("%Y-%m-%d %H:%M"),
                  sender_ids[0], v["dept_id"], v["subject"], v["importance"],
@@ -558,9 +559,13 @@ def set_ocr_result(mail_id, text, status):
 
 
 def pending_ocr(limit=20):
-    """مراسلات بلا نص OCR بعد (جديدة أو قديمة)، الأحدث أولًا."""
+    """مراسلات جديدة أُنشئت في هذا البرنامج وتنتظر OCR الخلفي، الأحدث أولًا.
+
+    فقط 'pending' الصريحة: الأرشيف المرحّل من البرنامج القديم ('skipped'
+    أو '' في قواعد رُحّلت قبل هذا الإصلاح) لا يدخل الطابور أبدًا، وإلا
+    عالج البرنامج مئات ملفات PDF القديمة عند كل تشغيل وجمّد الحفظ."""
     with db() as c:
         return c.execute(
             f"""SELECT m.id, m.rel_path FROM mail m
-                WHERE {ACTIVE_MAIL_SQL} AND COALESCE(m.ocr_status,'') IN ('','pending')
+                WHERE {ACTIVE_MAIL_SQL} AND m.ocr_status='pending'
                 ORDER BY m.id DESC LIMIT ?""", (limit,)).fetchall()

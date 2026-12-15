@@ -611,8 +611,8 @@ def execute_migration(plan, progress=None):
                     cur = c.execute(
                         """INSERT INTO mail(year,seq,received_date,scan_date,
                            sender_id,dept_id,subject,importance,ref_no,ref_date,
-                           pages,rel_path,notes)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           pages,rel_path,notes,ocr_status)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'skipped')""",
                         (item["year"], item["seq"], item["issue_date"],
                          scan_date, rid, None, item["subject"], "عادي",
                          item["ref_no"], item["issue_date"], pages,
@@ -663,7 +663,9 @@ def execute_migration(plan, progress=None):
             "ref_no": item["ref_no"],
             "source_file": item["source_file"],
             "new_rel_path": rel,
-            "note": " | ".join(note_parts),
+            "note": " | ".join(
+                note_parts + (["الأرشيف القديم لن يُعالج OCR تلقائيًا"]
+                              if status == "imported" else [])),
         })
     report_path = _write_report(report, plan["new_root"])
     old_rows = plan["totals"]["old_rows"]
@@ -689,6 +691,8 @@ def run_migration(old_db, old_root, new_root, include_orphans=False,
 def format_plan(plan):
     lines = ["الترقيم: الرقم التسلسلي = id القديم، "
              "ورقم المراسلة = الرقم القديم/السنة (يُحفظ كما هو ولو تكرر).",
+             "الأرشيف القديم لن يُعالج OCR تلقائيًا (حتى لا يتجمد البرنامج)؛ "
+             "OCR الخلفي للمراسلات الجديدة فقط.",
              f"سجلات القاعدة القديمة: {plan['totals']['old_rows']}",
              f"ستُستورد: {plan['totals']['to_import']}   "
              f"ستُتخطى: {plan['totals']['to_skip']}",

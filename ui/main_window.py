@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from datetime import date, datetime, timedelta
 
 from PyQt5.QtCore import QEvent, QSize, QThread, QTimer, Qt, pyqtSignal
@@ -54,7 +55,9 @@ from ui.widgets import (
 
 
 class _OcrQueueWorker(QThread):
-    """يعالج المراسلات بلا نص OCR في الخلفية ويخزن النص للبحث."""
+    """يعالج المراسلات الجديدة المعلّمة pending في الخلفية ويخزن النص للبحث.
+
+    الأرشيف المرحّل لا يدخل هنا (انظر pending_ocr)."""
     finished_count = pyqtSignal(int)
 
     def run(self):
@@ -62,6 +65,12 @@ class _OcrQueueWorker(QThread):
         for row in pending_ocr():
             if getattr(self, "_stop", False):
                 break
+            if done:
+                # مهلة قصيرة بين مراسلة وأخرى حتى لا يخنق الطابور
+                # المعالج أثناء إدخال مراسلة جديدة أو حفظها.
+                time.sleep(2)
+                if getattr(self, "_stop", False):
+                    break
             path = full_path(row["rel_path"])
             if not os.path.exists(path):
                 set_ocr_result(row["id"], "", "missing")

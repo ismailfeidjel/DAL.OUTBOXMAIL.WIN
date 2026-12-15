@@ -182,6 +182,13 @@ def main():
     check("join rows created",
           all(repo.recipient_ids_of(r["id"]) == [r["sender_id"]]
               for r in mails.values()))
+    check("migrated archive not queued for OCR",
+          all(r["ocr_status"] == "skipped" for r in mails.values())
+          and repo.pending_ocr() == [],
+          str([(r["subject"], r["ocr_status"]) for r in mails.values()]))
+    check("preview notes old archive OCR skipped",
+          "الأرشيف القديم لن يُعالج OCR تلقائيًا"
+          in migration.format_plan(plan))
 
     # ── إعادة التشغيل: لا تكرار ───────────────────────────────────────────────
     plan2, summary2 = migration.run_migration(old_db, old_root, new_root,

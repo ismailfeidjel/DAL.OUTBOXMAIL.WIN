@@ -376,6 +376,41 @@ def save_not_blocked_by_ocr():
     assert repository.create_mail(v, 1, writer=writer)
     return "save <2.5s with stuck OCR, preprocess capped, quick=1 pass"
 step("save not blocked by OCR", save_not_blocked_by_ocr)
+def ocr_queue_only_new():
+    # انحدار: بعد ترحيل 236 سجلًا قديمًا (ocr_status='') كان طابور OCR
+    # الخلفي يعالج 20 ملفًا قديمًا عند كل تشغيل/تحديث فيجمّد الحفظ.
+    # الآن: '' و'skipped' و'done' لا تدخل الطابور، و'pending' فقط.
+    import time
+    from database import db as _db
+    sid = repository.senders_by_usage()[0]["id"]
+    with _db() as c:
+        c.execute("UPDATE mail SET ocr_status='done' "
+                  "WHERE ocr_status='pending'")
+        for seq in range(1, 237):
+            status = "" if seq <= 234 else ("skipped" if seq == 235
+                                            else "done")
+            c.execute(
+                "INSERT INTO mail(year,seq,received_date,scan_date,sender_id,"
+                "subject,importance,ref_no,ref_date,pages,rel_path,notes,"
+                "ocr_status) VALUES(2025,?,'2025-01-01','2025-01-01',?,"
+                "?,'عادي','','2025-01-01',1,?,'',?)",
+                (seq, sid, f"أرشيف قديم {seq}", f"old/{seq}.pdf", status))
+    assert repository.pending_ocr() == [], repository.pending_ocr()
+    v = dict(received_date="2026-12-15", sender_id=sid, sender_ids=[sid],
+             dept_id=None, subject="جديدة بعد الأرشيف", importance="عادي",
+             ref_no="", ref_date="", notes="")
+    t0 = time.time()
+    mid = repository.create_mail(v, 1)
+    elapsed = time.time() - t0
+    assert elapsed < 2.5, f"save with 236 old records took {elapsed:.1f}s"
+    assert repository.get_mail(mid)["ocr_status"] == "pending"
+    queued = [r["id"] for r in repository.pending_ocr()]
+    assert queued == [mid], queued
+    t0 = time.time()
+    rows = repository.query_mails(year=2025)
+    assert len(rows) == 236 and time.time() - t0 < 2.5
+    return "236 old records queue 0 OCR, new record pending, save fast"
+step("ocr queue only new records", ocr_queue_only_new)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)
