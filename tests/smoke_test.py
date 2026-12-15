@@ -9,7 +9,7 @@ from PyQt5.QtTest import QTest
 import paths, database, sample_data, repository
 from ui.main_window import MainWindow
 from ui.scan_dialog import ScanDialog
-from ui.dialogs import MailDialog
+from ui.dialogs import MailDialog, RecipientsPopupDialog
 from ui.migration_dialog import MigrationDialog
 import ui.main_window as mw_module
 app = QApplication(sys.argv); app.setLayoutDirection(Qt.RightToLeft)
@@ -40,7 +40,7 @@ step("feeder scan", lambda: (d._start_scan("feeder"), wait(), len(d.pages))[2])
 step("glass scan", lambda: (d._start_scan("glass"), wait(), len(d.pages))[2])
 saved = []; d.mail_saved.connect(saved.append)
 def fake(self):
-    self.set_selected_sender_ids([self.lst_senders.item(0).data(Qt.UserRole)])
+    self.set_selected_sender_ids([repository.senders_by_usage()[0]["id"]])
     self.ed_subject.setText("اختبار بعد التقسيم"); return QDialog.Accepted
 MailDialog.exec_ = fake
 def save():
@@ -135,8 +135,9 @@ def preview_and_validation():
     try: d._ok()
     finally: QMessageBox.warning = orig_warn
     assert warned and d.result() != QDialog.Accepted
-    # تحديد اثنين يحفظ
-    ids = [d.lst_senders.item(i).data(Qt.UserRole) for i in range(2)]
+    # تحديد اثنين يحفظ (لا قائمة داخل النافذة: الاختيار منبثق)
+    assert not hasattr(d, "lst_senders") and d.b_recipients.text()
+    ids = [r["id"] for r in repository.senders_by_usage()[:2]]
     d.set_selected_sender_ids(ids)
     d._ok(); assert d.result() == QDialog.Accepted
     v = d.values(); assert v["sender_ids"] == ids and v["sender_id"] == ids[0]
@@ -148,6 +149,75 @@ def preview_and_validation():
         assert ds.lbl_preview is None and ds._preview_pm is None
     return "preview-left + zero-recipient rejected + two selected + secret"
 step("save dialog preview + recipients", preview_and_validation)
+
+def recipients_popup():
+    from database import db as _db
+    # جهات إضافية للاختبار: دائرتان ومؤسسة فارغة الفئة تبقى كما هي
+    extra = [repository.add_sender(dict(
+        name=f"دائرة اختبار {i}", category="دوائر", address="",
+        phone="", notes="")) for i in (1, 2)]
+    with _db() as c:
+        dawair = [r["id"] for r in c.execute(
+            "SELECT id FROM senders WHERE category='دوائر' AND active=1")]
+        baladiyat = [r["id"] for r in c.execute(
+            "SELECT id FROM senders WHERE category='بلديات' AND active=1")]
+        wizarat = [r["id"] for r in c.execute(
+            "SELECT id FROM senders WHERE category='وزارة' AND active=1")]
+        muassasat = [r["id"] for r in c.execute(
+            "SELECT id FROM senders WHERE category='مؤسسات' AND active=1")]
+    assert len(dawair) >= 3 and baladiyat and wizarat
+    # بلا تحديد سابق: دوائر افتراضيًا، بلا تأشير = كل الدوائر
+    pop = RecipientsPopupDialog(w, [])
+    assert pop.category() == "دوائر", pop.category()
+    assert pop.checked_ids() == [] and pop.is_all()
+    assert set(pop.result_ids()) == set(dawair)
+    assert "كل دوائر" in pop.summary_text(), pop.summary_text()
+    assert pop.b_ok.isEnabled()
+    # تأشير جهة واحدة = هي فقط
+    pop.lst.item(0).setCheckState(Qt.Checked)
+    only = pop.lst.item(0).data(Qt.UserRole)
+    assert pop.result_ids() == [only] and not pop.is_all()
+    # تحديد الكل ثم إلغاء التحديد: كلاهما «الكل»
+    pop._set_all(Qt.Checked)
+    assert pop.is_all() and "كل دوائر" in pop.summary_text()
+    pop._set_all(Qt.Unchecked)
+    assert pop.is_all() and set(pop.result_ids()) == set(dawair)
+    # تبديل الفئة يصفّر التأشير
+    pop.lst.item(0).setCheckState(Qt.Checked)
+    pop.rb_cats["بلديات"].setChecked(True)
+    assert pop.category() == "بلديات" and pop.checked_ids() == []
+    assert set(pop.result_ids()) == set(baladiyat)
+    assert sum(rb.isChecked() for rb in pop.rb_cats.values()) == 1
+    # فئة فارغة: لا تأكيد
+    if not muassasat:
+        pop.rb_cats["مؤسسات"].setChecked(True)
+        assert not pop.b_ok.isEnabled() and pop.result_ids() == []
+        assert "لا توجد جهات" in pop.summary_text()
+    # تعديل: استنتاج الفئة وتأشير الحاليين؛ الكل يُعرض بلا تأشير
+    pop2 = RecipientsPopupDialog(w, wizarat[:2])
+    assert pop2.category() == "وزارة"
+    assert set(pop2.checked_ids()) == set(wizarat[:2])
+    pop3 = RecipientsPopupDialog(w, dawair)
+    assert pop3.category() == "دوائر" and pop3.checked_ids() == []
+    assert pop3.is_all()
+    # قديم متعدد الفئات: تحذير، والتأكيد يُبقي فئة الأول فقط
+    pop4 = RecipientsPopupDialog(w, [wizarat[0], baladiyat[0]])
+    assert pop4.category() == "وزارة" and pop4.lbl_legacy.isVisibleTo(pop4)
+    assert pop4.result_ids() == [wizarat[0]]
+    # ملخص نافذة الحفظ: كل الدوائر
+    d = MailDialog(w)
+    d.set_selected_sender_ids(pop.result_ids() if False else dawair)
+    assert "كل دوائر" in d.lbl_recipients_hint.text(), \
+        d.lbl_recipients_hint.text()
+    # حفظ «كل الدوائر» بسطور صريحة
+    v = dict(received_date="2026-12-15", sender_id=dawair[0],
+             sender_ids=dawair, dept_id=None,
+             subject="مراسلة إلى كل الدوائر اختبار", importance="عادي",
+             ref_no="", ref_date="", notes="")
+    mid = repository.create_mail(v, 1)
+    assert set(repository.recipient_ids_of(mid)) == set(dawair)
+    return f"popup: all-dawair={len(dawair)} explicit rows"
+step("recipients popup", recipients_popup)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)

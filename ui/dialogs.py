@@ -10,8 +10,9 @@ from PyQt5.QtCore import QDate, QLocale, QSize, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon, QImage, QKeySequence, QPixmap, QTransform
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
-    QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListView,
-    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
+    QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QListView, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
+    QPushButton, QRadioButton,
     QHeaderView, QShortcut, QSpinBox, QTableWidget,
     QTableWidgetItem, QToolButton, QVBoxLayout, QWidget
 )
@@ -27,7 +28,7 @@ from ui.icons import make_nav_icon
 
 
 class SenderDialog(QDialog):
-    def __init__(self, parent, row=None):
+    def __init__(self, parent, row=None, category=None):
         super().__init__(parent)
         self.row = row
         self.setWindowTitle("تعديل مرسل إليه" if row else "إضافة مرسل إليه")
@@ -39,6 +40,8 @@ class SenderDialog(QDialog):
         self.cmb_cat.addItems(CATEGORIES)
         if row:
             self.cmb_cat.setCurrentText(row["category"])
+        elif category in CATEGORIES:
+            self.cmb_cat.setCurrentText(category)
         self.ed_addr = QLineEdit(row["address"] if row else "")
         self.ed_phone = QLineEdit(row["phone"] if row else "")
         self.ed_notes = QLineEdit(row["notes"] if row else "")
@@ -69,16 +72,6 @@ class SenderDialog(QDialog):
         close = [n for n in names if difflib.SequenceMatcher(None, name, n).ratio() >= 0.85]
         if close and QMessageBox.question(
                 self, "اسم مشابه", f"يوجد اسم مشابه جدًا: «{close[0]}».\nهل تريد المتابعة؟",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
-        dup_subject = self._duplicate_subject()
-        if dup_subject and QMessageBox.question(
-                self, "موضوع مكرر",
-                f"يوجد مراسلة سابقة بنفس الموضوع وتشترك في مرسل إليه: "
-                f"الصادر {dup_subject['seq']}/{dup_subject['year']} — "
-                f"بتاريخ {dup_subject['received_date']}\n"
-                f"الموضوع: {dup_subject['subject'] or '—'}\n\n"
-                "هل تريد حفظ هذه المراسلة رغم ذلك؟",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self.accept()
@@ -146,6 +139,224 @@ class _OcrWorker(QThread):
             self.done.emit(ocr_file(self.path))
         except Exception as e:
             self.failed.emit(str(e))
+
+
+class RecipientsPopupDialog(QDialog):
+    """اختيار المرسل إليهم: فئة واحدة (radio) ثم جهاتها (checkboxes).
+
+    بدون تأشير أي جهة = الإرسال إلى كل جهات الفئة المختارة.
+    """
+
+    def __init__(self, parent, selected_ids=None):
+        super().__init__(parent)
+        self.setWindowTitle("اختيار المرسل إليهم")
+        self.setMinimumWidth(520)
+        self._initial_ids = list(dict.fromkeys(
+            int(x) for x in (selected_ids or []) if x))
+        self._senders = []
+        self._category = None
+        self._legacy_multi = False
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("١- اختر الفئة (فئة واحدة فقط):"))
+        self.rb_cats = {}
+        self._cat_group = QButtonGroup(self)
+        grid = QGridLayout()
+        for i, cat in enumerate(CATEGORIES):
+            rb = QRadioButton(cat)
+            self.rb_cats[cat] = rb
+            self._cat_group.addButton(rb)
+            rb.toggled.connect(
+                lambda on, c=cat: self._category_changed(c) if on else None)
+            grid.addWidget(rb, i // 4, i % 4)
+        lay.addLayout(grid)
+
+        hint = QLabel("٢- أشّر على الجهات المطلوبة — "
+                      "بدون تأشير = الإرسال إلى كل جهات الفئة.")
+        hint.setStyleSheet("font-weight:bold;color:#3C3489;")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self.lbl_legacy = QLabel(
+            "تنبيه: المرسل إليهم الحاليون من عدة فئات. التأكيد هنا سيُبقي "
+            "جهات هذه الفئة فقط؛ الإلغاء يحفظهم كما هم.")
+        self.lbl_legacy.setStyleSheet("color:#A32D2D;")
+        self.lbl_legacy.setWordWrap(True)
+        self.lbl_legacy.setVisible(False)
+        lay.addWidget(self.lbl_legacy)
+
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("بحث في جهات الفئة…")
+        self.ed_search.textChanged.connect(self._filter)
+        lay.addWidget(self.ed_search)
+
+        self.lst = QListWidget()
+        self.lst.setMinimumHeight(220)
+        self.lst.setSelectionMode(QAbstractItemView.NoSelection)
+        self.lst.itemChanged.connect(lambda _it: self._upd_summary())
+        lay.addWidget(self.lst, 1)
+
+        helpers = QHBoxLayout()
+        self.b_all = QPushButton("تحديد الكل")
+        self.b_all.clicked.connect(lambda: self._set_all(Qt.Checked))
+        self.b_none = QPushButton("إلغاء التحديد (يعني الكل)")
+        self.b_none.clicked.connect(lambda: self._set_all(Qt.Unchecked))
+        self.b_add = QPushButton("إضافة مرسل إليه جديد…")
+        self.b_add.clicked.connect(self._new_sender)
+        helpers.addWidget(self.b_all)
+        helpers.addWidget(self.b_none)
+        helpers.addStretch()
+        helpers.addWidget(self.b_add)
+        lay.addLayout(helpers)
+
+        self.lbl_summary = QLabel()
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setStyleSheet(
+            "background:#EEEDFE;border-radius:6px;padding:8px;color:#26215C;")
+        lay.addWidget(self.lbl_summary)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.b_ok = bb.button(QDialogButtonBox.Ok)
+        self.b_ok.setText("تأكيد الاختيار")
+        bb.button(QDialogButtonBox.Cancel).setText("إلغاء")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        self._reload()
+        category, checked = self._infer_initial()
+        self._category = category
+        self.rb_cats[category].blockSignals(True)
+        self.rb_cats[category].setChecked(True)
+        self.rb_cats[category].blockSignals(False)
+        self.lbl_legacy.setVisible(self._legacy_multi)
+        self._fill_list(checked)
+
+    # ── البيانات ──────────────────────────────────────────────────────────
+    def _reload(self):
+        self._senders = [dict(r) for r in senders_by_usage(self._initial_ids)]
+        counts = {cat: 0 for cat in CATEGORIES}
+        for r in self._senders:
+            if r["category"] in counts:
+                counts[r["category"]] += 1
+        for cat, rb in self.rb_cats.items():
+            rb.setText(f"{cat} ({counts[cat]})")
+
+    def _members(self, category=None):
+        category = category or self._category
+        return [r for r in self._senders if r["category"] == category]
+
+    def _infer_initial(self):
+        """الفئة من أول مرسل إليه حالي؛ الكل يُعرض بلا تأشير."""
+        by_id = {r["id"]: r for r in self._senders}
+        known = [by_id[sid] for sid in self._initial_ids if sid in by_id]
+        if not known:
+            for cat in ("دوائر",) + tuple(CATEGORIES):
+                if self._members(cat):
+                    return cat, []
+            return "دوائر", []
+        category = known[0]["category"]
+        if category not in CATEGORIES:
+            category = "أخرى"
+        checked = [r["id"] for r in known if r["category"] == category]
+        self._legacy_multi = len(checked) != len(known)
+        member_ids = [r["id"] for r in self._members(category)]
+        if member_ids and set(checked) == set(member_ids):
+            checked = []          # الكل: التمثيل الموحّد هو بلا تأشير
+        return category, checked
+
+    def _fill_list(self, checked_ids):
+        checked = set(checked_ids)
+        self.lst.blockSignals(True)
+        self.lst.clear()
+        for r in self._members():
+            it = QListWidgetItem(r["name"])
+            it.setData(Qt.UserRole, r["id"])
+            it.setData(Qt.UserRole + 1, r["name"])
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if r["id"] in checked else Qt.Unchecked)
+            self.lst.addItem(it)
+        self.lst.blockSignals(False)
+        self._filter(self.ed_search.text())
+        self._upd_summary()
+
+    def _category_changed(self, category):
+        if category == self._category:
+            return
+        self._category = category
+        self.lbl_legacy.setVisible(False)
+        self._fill_list([])       # تبديل الفئة يصفّر التأشير: بلا تأشير = الكل
+
+    def _filter(self, text):
+        needle = normalize_arabic(text or "")
+        for i in range(self.lst.count()):
+            it = self.lst.item(i)
+            it.setHidden(bool(needle)
+                         and needle not in normalize_arabic(it.text()))
+
+    def _set_all(self, state):
+        self.lst.blockSignals(True)
+        for i in range(self.lst.count()):
+            self.lst.item(i).setCheckState(state)
+        self.lst.blockSignals(False)
+        self._upd_summary()
+
+    def _new_sender(self):
+        was_all = self.is_all()
+        checked = self.checked_ids()
+        d = SenderDialog(self, category=self._category)
+        if d.exec_() != QDialog.Accepted:
+            return
+        new_id = add_sender(d.values())
+        if new_id not in self._initial_ids:
+            self._initial_ids.append(new_id)
+        self._reload()
+        # إن كان الاختيار «الكل» يبقى «الكل» ويشمل الجديد؛ وإلا يُؤشَّر الجديد.
+        self._fill_list([] if was_all else [*checked, new_id])
+
+    # ── النتيجة ───────────────────────────────────────────────────────────
+    def category(self):
+        return self._category
+
+    def checked_ids(self):
+        return [self.lst.item(i).data(Qt.UserRole)
+                for i in range(self.lst.count())
+                if self.lst.item(i).checkState() == Qt.Checked]
+
+    def is_all(self):
+        members = self._members()
+        checked = self.checked_ids()
+        return bool(members) and (not checked
+                                  or len(checked) == len(members))
+
+    def result_ids(self):
+        """المؤشَّرون فقط، أو كل جهات الفئة عند عدم التأشير.
+
+        ترتيب الرئيسي: أول محدد سابقًا إن بقي محددًا، وإلا أول القائمة.
+        """
+        checked = self.checked_ids()
+        if not checked:
+            return [r["id"] for r in self._members()]
+        prior = [sid for sid in self._initial_ids if sid in checked]
+        return prior + [sid for sid in checked if sid not in prior]
+
+    def summary_text(self):
+        members = self._members()
+        if not members:
+            return (f"لا توجد جهات في فئة «{self._category}» بعد — "
+                    "أضف مرسلًا إليه جديدًا أو اختر فئة أخرى.")
+        ids = self.result_ids()
+        by_id = {r["id"]: r["name"] for r in members}
+        if self.is_all():
+            return (f"سيُرسل إلى: كل {self._category} ({len(ids)}) — "
+                    f"الرئيسي: {by_id[ids[0]]} (مجلد حفظ الملف).")
+        names = [by_id[sid] for sid in ids]
+        return (f"سيُرسل إلى ({len(names)}): {'، '.join(names)} — "
+                f"الرئيسي: {names[0]} (مجلد حفظ الملف).")
+
+    def _upd_summary(self):
+        self.lbl_summary.setText(self.summary_text())
+        self.b_ok.setEnabled(bool(self._members()))
 
 
 class MailDialog(QDialog):
@@ -232,35 +443,22 @@ class MailDialog(QDialog):
                              if row else QDate.currentDate())
         self.dt_recv.dateChanged.connect(self._upd_num)
 
-        # تحديد عدة مرسل إليهم: قائمة قابلة للتأشير + بحث سريع.
-        # أول محدد هو الرئيسي (مجلد حفظ الملف).
+        # اختيار المرسل إليهم في نافذة منبثقة: فئة واحدة ثم جهاتها،
+        # وبدون تأشير = كل جهات الفئة. هنا ملخص الاختيار فقط.
         self._selected_sender_ids = []
-        self.ed_sender_search = QLineEdit()
-        self.ed_sender_search.setPlaceholderText("بحث عن مرسل إليه…")
-        self.ed_sender_search.textChanged.connect(self._filter_recipients)
-        btn_add = QToolButton()
-        btn_add.setIcon(make_nav_icon("add"))
-        btn_add.setIconSize(QSize(20, 20))
-        btn_add.setToolTip("إضافة مرسل إليه جديد")
-        btn_add.clicked.connect(self._new_sender)
-        search_row = QHBoxLayout()
-        search_row.setContentsMargins(0, 0, 0, 0)
-        search_row.addWidget(self.ed_sender_search, 1)
-        search_row.addWidget(btn_add)
-        self.lst_senders = QListWidget()
-        self.lst_senders.setMaximumHeight(132)
-        self.lst_senders.setSelectionMode(QAbstractItemView.NoSelection)
-        self.lst_senders.itemChanged.connect(self._recipient_toggled)
+        self._recipients_category = None
+        self._recipients_all = False
         self.lbl_recipients_hint = QLabel()
         self.lbl_recipients_hint.setObjectName("sub")
         self.lbl_recipients_hint.setWordWrap(True)
+        self.b_recipients = QPushButton("اختيار المرسل إليهم…")
+        self.b_recipients.clicked.connect(self._open_recipients)
         sw = QWidget()
-        sh = QVBoxLayout(sw)
+        sh = QHBoxLayout(sw)
         sh.setContentsMargins(0, 0, 0, 0)
-        sh.setSpacing(4)
-        sh.addLayout(search_row)
-        sh.addWidget(self.lst_senders)
-        sh.addWidget(self.lbl_recipients_hint)
+        sh.setSpacing(6)
+        sh.addWidget(self.lbl_recipients_hint, 1)
+        sh.addWidget(self.b_recipients)
 
         self.cmb_dept = QComboBox()
         self.cmb_dept.addItem("—", None)
@@ -423,50 +621,36 @@ class MailDialog(QDialog):
                 for i in range(self.thumb_strip.count())]
 
     def _fill_recipients(self, selected_ids=None):
-        selected = list(selected_ids or [])
-        self._selected_sender_ids = list(selected)
-        self.lst_senders.blockSignals(True)
-        self.lst_senders.clear()
-        for r in senders_by_usage(selected):
-            it = QListWidgetItem(f"{r['name']} ({r['category']})")
-            it.setData(Qt.UserRole, r["id"])
-            it.setData(Qt.UserRole + 1, r["name"])
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Checked if r["id"] in selected else Qt.Unchecked)
-            self.lst_senders.addItem(it)
-        self.lst_senders.blockSignals(False)
-        self._filter_recipients(self.ed_sender_search.text())
-        self._upd_recipients_hint()
+        self.set_selected_sender_ids(selected_ids or [])
 
-    def _filter_recipients(self, text):
-        needle = normalize_arabic(text or "")
-        for i in range(self.lst_senders.count()):
-            it = self.lst_senders.item(i)
-            it.setHidden(bool(needle) and needle not in normalize_arabic(it.text()))
-
-    def _recipient_toggled(self, item):
-        sid = item.data(Qt.UserRole)
-        if item.checkState() == Qt.Checked:
-            if sid not in self._selected_sender_ids:
-                self._selected_sender_ids.append(sid)
-        elif sid in self._selected_sender_ids:
-            self._selected_sender_ids.remove(sid)
-        self._upd_recipients_hint()
+    def _open_recipients(self):
+        d = RecipientsPopupDialog(self, self._selected_sender_ids)
+        if d.exec_() == QDialog.Accepted:
+            self._selected_sender_ids = d.result_ids()
+            self._recipients_category = d.category()
+            self._recipients_all = d.is_all()
+            self._upd_recipients_hint()
 
     def _upd_recipients_hint(self):
-        by_id = {}
-        for i in range(self.lst_senders.count()):
-            it = self.lst_senders.item(i)
-            by_id[it.data(Qt.UserRole)] = it.data(Qt.UserRole + 1)
-        names = [by_id[sid] for sid in self._selected_sender_ids if sid in by_id]
-        if names:
+        if not self._selected_sender_ids:
             self.lbl_recipients_hint.setText(
-                f"المحددون ({len(names)}): {'، '.join(names)} — "
-                f"الرئيسي: {names[0]} (مجلد حفظ الملف).")
+                "لم يُحدد مرسل إليهم بعد — اضغط «اختيار المرسل إليهم…»")
+            return
+        by_id = {r["id"]: r for r in senders_by_usage(
+            self._selected_sender_ids)}
+        names = [by_id[sid]["name"] for sid in self._selected_sender_ids
+                 if sid in by_id]
+        if not names:
+            self.lbl_recipients_hint.setText(
+                "لم يُحدد مرسل إليهم بعد — اضغط «اختيار المرسل إليهم…»")
+        elif self._recipients_all and self._recipients_category:
+            self.lbl_recipients_hint.setText(
+                f"كل {self._recipients_category} ({len(names)}) — "
+                f"الرئيسي: {names[0]}.")
         else:
             self.lbl_recipients_hint.setText(
-                "أشّر على مرسل إليه واحد على الأقل؛ أول محدد هو الرئيسي "
-                "(مجلد حفظ الملف).")
+                f"المحددون ({len(names)}): {'، '.join(names)} — "
+                f"الرئيسي: {names[0]}.")
 
     def selected_sender_ids(self):
         return list(self._selected_sender_ids)
@@ -474,12 +658,22 @@ class MailDialog(QDialog):
     def set_selected_sender_ids(self, ids):
         wanted = list(dict.fromkeys(int(x) for x in ids if x))
         self._selected_sender_ids = wanted
-        self.lst_senders.blockSignals(True)
-        for i in range(self.lst_senders.count()):
-            it = self.lst_senders.item(i)
-            it.setCheckState(Qt.Checked if it.data(Qt.UserRole) in wanted
-                             else Qt.Unchecked)
-        self.lst_senders.blockSignals(False)
+        # استنتاج الفئة و«الكل» للملخص (تعديل/سابقة/OCR)
+        self._recipients_category = None
+        self._recipients_all = False
+        if wanted:
+            rows = [dict(r) for r in senders_by_usage(wanted)]
+            by_id = {r["id"]: r for r in rows}
+            known = [by_id[sid] for sid in wanted if sid in by_id]
+            if known:
+                cats = {r["category"] for r in known}
+                if len(cats) == 1:
+                    cat = known[0]["category"]
+                    members = [r for r in rows if r["category"] == cat]
+                    self._recipients_category = cat
+                    self._recipients_all = (
+                        len(members) > 1
+                        and {r["id"] for r in members} == set(wanted))
         self._upd_recipients_hint()
 
     def _rescan_file(self):
@@ -493,12 +687,6 @@ class MailDialog(QDialog):
         if self.on_rescan():
             self.rescanned = True
             self.lbl_rescan_state.setText("تمت إعادة مسح الملف.")
-
-    def _new_sender(self):
-        d = SenderDialog(self)
-        if d.exec_() == QDialog.Accepted:
-            new_id = add_sender(d.values())
-            self._fill_recipients([*self._selected_sender_ids, new_id])
 
     def _upd_num(self):
         if self.row:
@@ -531,14 +719,12 @@ class MailDialog(QDialog):
         if fields.get("importance"):
             self.cmb_imp.setCurrentText(fields["importance"])
         if fields.get("sender"):
+            # اقتراح OCR: تُختار فئة الجهة المطابقة وتُؤشَّر وحدها.
             needle = normalize_arabic(fields["sender"])
-            for i in range(self.lst_senders.count()):
-                it = self.lst_senders.item(i)
-                name = normalize_arabic(it.data(Qt.UserRole + 1))
+            for r in senders_by_usage(self._selected_sender_ids):
+                name = normalize_arabic(r["name"])
                 if needle and (needle in name or name in needle):
-                    if it.data(Qt.UserRole) not in self._selected_sender_ids:
-                        self.set_selected_sender_ids(
-                            [*self._selected_sender_ids, it.data(Qt.UserRole)])
+                    self.set_selected_sender_ids([r["id"]])
                     break
         if not fields.get("subject"):
             excerpt = (text or "").strip()[:600] or "(نص فارغ)"
@@ -627,8 +813,8 @@ class MailDialog(QDialog):
     def _ok(self):
         if not self._selected_sender_ids:
             QMessageBox.warning(self, "لم يُحدد مرسل إليه",
-                                "أشّر على مرسل إليه واحد على الأقل من القائمة، "
-                                "أو أضفه بزر +.")
+                                "اضغط «اختيار المرسل إليهم…» واختر الفئة؛ "
+                                "بدون تأشير جهات تُرسل المراسلة إلى كل جهات الفئة.")
             return
         if not self.ed_subject.text().strip():
             QMessageBox.warning(self, "بيانات ناقصة", "يرجى إدخال الموضوع.")
