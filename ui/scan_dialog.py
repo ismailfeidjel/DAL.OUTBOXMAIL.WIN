@@ -1113,7 +1113,8 @@ class ScanDialog(QDialog):
             p["split_after"] = False
         self.saves.append(("new", mid, [p["uid"] for p in sel], 0, ""))
         self.undo_stack.clear()      # لا يلغي Ctrl+Z صفحات محفوظة من الشبكة
-        self.prefill = dict(sender_id=v["sender_id"], received_date=v["received_date"], dept_id=v["dept_id"])
+        self.prefill = dict(sender_id=v["sender_id"], sender_ids=v.get("sender_ids"),
+                                received_date=v["received_date"], dept_id=v["dept_id"])
         self._rebuild([])
         for i, p in enumerate(self.pages):
             if not p["saved"]:

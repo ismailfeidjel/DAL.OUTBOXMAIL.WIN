@@ -40,7 +40,8 @@ step("feeder scan", lambda: (d._start_scan("feeder"), wait(), len(d.pages))[2])
 step("glass scan", lambda: (d._start_scan("glass"), wait(), len(d.pages))[2])
 saved = []; d.mail_saved.connect(saved.append)
 def fake(self):
-    self.cmb_sender.setCurrentIndex(0); self.ed_subject.setText("اختبار بعد التقسيم"); return QDialog.Accepted
+    self.set_selected_sender_ids([self.lst_senders.item(0).data(Qt.UserRole)])
+    self.ed_subject.setText("اختبار بعد التقسيم"); return QDialog.Accepted
 MailDialog.exec_ = fake
 def save():
     for i in (0,1,2): d.grid.item(i).setSelected(True)
@@ -56,20 +57,49 @@ step("edit dialog builds", lambda: MailDialog(w, repository.get_mail(mid)).lbl_n
 for nm in ("senders_page","depts_page","stats_page"):
     step("refresh "+nm, getattr(w, nm).refresh)
 step("password roundtrip", lambda: (__import__("security").set_password("x1"), __import__("security").check_password("x1"), __import__("security").check_password("no")))
-def outgoing_fields():
+def removed_fields():
     d = MailDialog(w)
-    d.cmb_doc_type.setCurrentText("محضر")
-    d.cmb_dispatch.setCurrentText("تم الإرسال")
-    d.cmb_dispatch_method.setCurrentIndex(
-        d.cmb_dispatch_method.findData("يدوي"))
-    d.sp_attachments.setValue(2)
-    v = d.values()
-    assert v["doc_type"] == "محضر" and v["dispatch_status"] == "تم الإرسال"
-    assert v["dispatch_method"] == "يدوي" and v["attachments_count"] == 2
-    return v["doc_type"]
-step("outgoing dialog fields", outgoing_fields)
-step("search by doc type", lambda: (w.search.setText("محضر"), w.table.rowCount(), w.search.setText(""))[1] or (_ for _ in ()).throw(AssertionError("no rows")))
-step("stats dispatch labels", lambda: (w.stats_page.refresh(), "لم تُرسل بعد" in w.stats_page.lbl_dispatch["لم تُرسل بعد"].text())[1])
+    for attr in ("cmb_doc_type", "cmb_dispatch", "cmb_dispatch_method",
+                 "dt_dispatch", "sp_attachments", "rb", "ed_rno"):
+        assert not hasattr(d, attr), attr
+    assert "الرد" not in w.COLS and "رقم المراسلة" in w.COLS
+    assert "تاريخ المراسلة" in w.COLS
+    return "removed fields absent"
+step("removed fields absent", removed_fields)
+def multi_recipients():
+    from database import db as _db
+    with _db() as c:
+        sids = [r["id"] for r in c.execute(
+            "SELECT id FROM senders ORDER BY id LIMIT 3")]
+        names = [r["name"] for r in c.execute(
+            "SELECT name FROM senders ORDER BY id LIMIT 3")]
+    v = dict(received_date="2026-12-15", sender_id=sids[0],
+             sender_ids=sids, dept_id=None, subject="مراسلة لعدة جهات اختبار",
+             importance="عادي", ref_no="999/2026", ref_date="2026-12-14",
+             notes="")
+    mid = repository.create_mail(v, 1)
+    mail = repository.get_mail(mid)
+    assert repository.recipient_ids_of(mid) == sids
+    assert all(n in mail["senders"] for n in names), mail["senders"]
+    assert any(r["id"] == mid for r in repository.query_mails(text=names[1]))
+    assert any(r["id"] == mid for r in repository.query_mails(sender_ids={sids[2]}))
+    total, by_cat, by_sender = repository.current_year_counts(2026)
+    assert by_sender[sids[1]] >= 1
+    d = MailDialog(w, mail)
+    assert d.selected_sender_ids() == sids
+    # تعديل: إبقاء اثنين فقط
+    v2 = dict(v); v2["sender_ids"] = sids[:2]; v2["sender_id"] = sids[0]
+    repository.update_mail(mid, v2)
+    assert repository.recipient_ids_of(mid) == sids[:2]
+    # تعبئة رجعية من sender_id وحده
+    with _db() as c:
+        c.execute("DELETE FROM mail_recipients WHERE mail_id=?", (mid,))
+    database.init_db()
+    assert repository.recipient_ids_of(mid) == [sids[0]]
+    repository.update_mail(mid, v)   # استرجاع الثلاثة لفحص CSV
+    return mail["senders"]
+step("multi recipients", multi_recipients)
+step("stats labels", lambda: (w.stats_page.refresh(), "المرسل إليهم" in w.stats_page.lbl["recipients"].text())[1])
 def csv_export():
     path = os.path.join(tempfile.mkdtemp(prefix="outmail_csv_"), "سجل.csv")
     orig = mw_module.QFileDialog.getSaveFileName
@@ -80,12 +110,15 @@ def csv_export():
     finally:
         mw_module.QFileDialog.getSaveFileName = orig
     data = open(path, "rb").read()
-    assert data.startswith(b"\xef\xbb\xbf") and "حالة الإرسال".encode() in data
+    assert data.startswith(b"\xef\xbb\xbf") and "رقم المراسلة".encode() in data
+    assert "مراسلة لعدة جهات اختبار".encode() in data
+    for gone in ("حالة الرد", "نوع المراسلة", "حالة الإرسال", "عدد المرفقات"):
+        assert gone.encode() not in data, gone
     return len(data)
 step("csv export with BOM", csv_export)
 step("migration dialog builds", lambda: MigrationDialog(w).windowTitle())
 
-def preview_and_reply():
+def preview_and_validation():
     from PyQt5.QtGui import QPixmap, QColor
     pm = QPixmap(595, 842); pm.fill(QColor("white"))
     d = MailDialog(w, scan_pages=1, preview=pm)
@@ -94,31 +127,27 @@ def preview_and_reply():
     assert d.lbl_preview.mapTo(d, d.lbl_preview.rect().topLeft()).x() < \
         d.ed_subject.mapTo(d, d.ed_subject.rect().topLeft()).x(), "preview not on left"
     assert d.lbl_preview.pixmap() is not None and not d.lbl_preview.pixmap().isNull()
-    # تم الرد دون رقم ودون تاريخ
-    d.cmb_sender.setCurrentIndex(0); d.ed_subject.setText("رد بلا رقم")
-    d.rb["done"].setChecked(True); d.ed_rno.setText(""); d.ed_rdate_day.setText("")
-    assert d.ed_rdate_year.text() and d.ed_rdate_month.text()
-    d._ok(); assert d.result() == QDialog.Accepted
-    v = d.values(); assert v["reply_status"] == "done" and v["reply_no"] == "" and v["reply_date"] == ""
-    # تاريخ رد غير صحيح (يوم ممتلئ) يُرفض
-    d2 = MailDialog(w); d2.cmb_sender.setCurrentIndex(0); d2.ed_subject.setText("تاريخ خاطئ")
-    d2.rb["done"].setChecked(True); d2.ed_rdate_month.setText("13"); d2.ed_rdate_day.setText("40")
+    # صفر مرسل إليهم: يُرفض
+    d.ed_subject.setText("بلا مرسل إليه")
     warned = []
     orig_warn = QMessageBox.warning
     QMessageBox.warning = staticmethod(lambda *a, **k: warned.append(a))
-    try: d2._ok()
+    try: d._ok()
     finally: QMessageBox.warning = orig_warn
-    assert warned and d2.result() != QDialog.Accepted
+    assert warned and d.result() != QDialog.Accepted
+    # تحديد اثنين يحفظ
+    ids = [d.lst_senders.item(i).data(Qt.UserRole) for i in range(2)]
+    d.set_selected_sender_ids(ids)
+    d._ok(); assert d.result() == QDialog.Accepted
+    v = d.values(); assert v["sender_ids"] == ids and v["sender_id"] == ids[0]
     # تعديل مراسلة سرية: لا معاينة
-    secret = None
-    for r in repository.query_mails():
-        if r["importance"] == "سري":
-            secret = r; break
+    secret = next((r for r in repository.query_mails()
+                   if r["importance"] == "سري"), None)
     if secret is not None:
         ds = MailDialog(w, repository.get_mail(secret["id"]))
         assert ds.lbl_preview is None and ds._preview_pm is None
-    return "preview-left + done-empty + invalid-date + secret-no-preview"
-step("save dialog preview + reply optional", preview_and_reply)
+    return "preview-left + zero-recipient rejected + two selected + secret"
+step("save dialog preview + recipients", preview_and_validation)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)

@@ -12,18 +12,18 @@ from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
     QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListView,
     QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
-    QHeaderView, QRadioButton, QShortcut, QSpinBox, QTableWidget,
+    QHeaderView, QShortcut, QSpinBox, QTableWidget,
     QTableWidgetItem, QToolButton, QVBoxLayout, QWidget
 )
 
-from config import CATEGORIES, DISPATCH_METHODS, DISPATCH_STATUS, DOC_TYPES, IMPORTANCE, REPLY
+from config import CATEGORIES, IMPORTANCE
 from database import db
-from repository import add_sender, next_seq, senders_by_usage
+from repository import (add_sender, next_seq, normalize_arabic,
+                        recipient_ids_of, senders_by_usage)
 from deps import FITZ_OK, fitz
 from ocr import extract_fields, ocr_file
 from paths import full_path
 from ui.icons import make_nav_icon
-from ui.widgets import opt_date, opt_val, with_clear
 
 
 class SenderDialog(QDialog):
@@ -69,6 +69,16 @@ class SenderDialog(QDialog):
         close = [n for n in names if difflib.SequenceMatcher(None, name, n).ratio() >= 0.85]
         if close and QMessageBox.question(
                 self, "اسم مشابه", f"يوجد اسم مشابه جدًا: «{close[0]}».\nهل تريد المتابعة؟",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        dup_subject = self._duplicate_subject()
+        if dup_subject and QMessageBox.question(
+                self, "موضوع مكرر",
+                f"يوجد مراسلة سابقة بنفس الموضوع وتشترك في مرسل إليه: "
+                f"الصادر {dup_subject['seq']}/{dup_subject['year']} — "
+                f"بتاريخ {dup_subject['received_date']}\n"
+                f"الموضوع: {dup_subject['subject'] or '—'}\n\n"
+                "هل تريد حفظ هذه المراسلة رغم ذلك؟",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self.accept()
@@ -207,7 +217,7 @@ class MailDialog(QDialog):
             self.thumb_strip = strip
             lay.addWidget(strip)
         if prefill:
-            b_same = QPushButton("نفس معلومات السابقة (المرسل إليه وتاريخ الإصدار)")
+            b_same = QPushButton("نفس معلومات السابقة (المرسل إليهم وتاريخ الإصدار)")
             b_same.clicked.connect(self._apply_prefill)
             lay.addWidget(b_same)
         self.form = f = QFormLayout()
@@ -222,18 +232,35 @@ class MailDialog(QDialog):
                              if row else QDate.currentDate())
         self.dt_recv.dateChanged.connect(self._upd_num)
 
-        self.cmb_sender = QComboBox()
-        self.cmb_sender.setEditable(False)
+        # تحديد عدة مرسل إليهم: قائمة قابلة للتأشير + بحث سريع.
+        # أول محدد هو الرئيسي (مجلد حفظ الملف).
+        self._selected_sender_ids = []
+        self.ed_sender_search = QLineEdit()
+        self.ed_sender_search.setPlaceholderText("بحث عن مرسل إليه…")
+        self.ed_sender_search.textChanged.connect(self._filter_recipients)
         btn_add = QToolButton()
         btn_add.setIcon(make_nav_icon("add"))
         btn_add.setIconSize(QSize(20, 20))
         btn_add.setToolTip("إضافة مرسل إليه جديد")
         btn_add.clicked.connect(self._new_sender)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.addWidget(self.ed_sender_search, 1)
+        search_row.addWidget(btn_add)
+        self.lst_senders = QListWidget()
+        self.lst_senders.setMaximumHeight(132)
+        self.lst_senders.setSelectionMode(QAbstractItemView.NoSelection)
+        self.lst_senders.itemChanged.connect(self._recipient_toggled)
+        self.lbl_recipients_hint = QLabel()
+        self.lbl_recipients_hint.setObjectName("sub")
+        self.lbl_recipients_hint.setWordWrap(True)
         sw = QWidget()
-        sh = QHBoxLayout(sw)
+        sh = QVBoxLayout(sw)
         sh.setContentsMargins(0, 0, 0, 0)
-        sh.addWidget(self.cmb_sender, 1)
-        sh.addWidget(btn_add)
+        sh.setSpacing(4)
+        sh.addLayout(search_row)
+        sh.addWidget(self.lst_senders)
+        sh.addWidget(self.lbl_recipients_hint)
 
         self.cmb_dept = QComboBox()
         self.cmb_dept.addItem("—", None)
@@ -249,35 +276,7 @@ class MailDialog(QDialog):
         self.cmb_imp.addItems(IMPORTANCE)
         if row:
             self.cmb_imp.setCurrentText(row["importance"])
-        # حقول البريد الصادر داخل النافذة نفسها (دون تغيير بنية الواجهة)
-        def _row_val(key, default=""):
-            if not row:
-                return default
-            try:
-                value = row[key]
-            except (IndexError, KeyError):
-                return default
-            return default if value is None else value
-        self.cmb_doc_type = QComboBox()
-        self.cmb_doc_type.addItems(DOC_TYPES)
-        self.cmb_doc_type.setCurrentText(_row_val("doc_type", "رسالة") or "رسالة")
-        self.cmb_dispatch = QComboBox()
-        self.cmb_dispatch.addItems(DISPATCH_STATUS)
-        self.cmb_dispatch.setCurrentText(
-            _row_val("dispatch_status", "لم تُرسل بعد") or "لم تُرسل بعد")
-        self.cmb_dispatch_method = QComboBox()
-        self.cmb_dispatch_method.addItem("—", "")
-        for method in DISPATCH_METHODS:
-            self.cmb_dispatch_method.addItem(method, method)
-        method_index = self.cmb_dispatch_method.findData(
-            _row_val("dispatch_method", ""))
-        self.cmb_dispatch_method.setCurrentIndex(max(0, method_index))
-        self.dt_dispatch = opt_date(_row_val("dispatch_date", ""))
-        self.w_dispatch_date = with_clear(self.dt_dispatch)
-        self.sp_attachments = QSpinBox()
-        self.sp_attachments.setRange(0, 999)
-        self.sp_attachments.setValue(int(_row_val("attachments_count", 0) or 0))
-        # مرجع المراسلة: سنة / رقم، والسنة الحالية جاهزة
+        # رقم المراسلة: سنة / رقم، والسنة الحالية جاهزة
         ref_parts = (row["ref_no"] if row else "").split("/")
         ref_number = ref_parts[0] if len(ref_parts) > 1 else (ref_parts[0] if ref_parts else "")
         ref_year = ref_parts[1] if len(ref_parts) > 1 else str(date.today().year)
@@ -299,7 +298,7 @@ class MailDialog(QDialog):
         refno_l.addWidget(self.ed_refno_number)
         refno_l.addStretch()
         self.w_refno = refno_w
-        # تاريخ المرجع: سنة وشهر جاهزان، واليوم فارغ
+        # تاريخ المراسلة: سنة وشهر جاهزان، واليوم فارغ
         ref_date_parts = (row["ref_date"] if row else "").split("-")
         today = date.today()
         self.ed_ref_year = QLineEdit(ref_date_parts[0] if len(ref_date_parts) == 3 else str(today.year))
@@ -322,66 +321,6 @@ class MailDialog(QDialog):
         refdate_l.addStretch()
         self.w_ref = refdate_w
 
-        self.rb = {}
-        grp = QButtonGroup(self)
-        rw = QWidget()
-        rh = QHBoxLayout(rw)
-        rh.setContentsMargins(0, 0, 0, 0)
-        for key in ("need", "none", "done"):
-            b = QRadioButton(REPLY[key])
-            grp.addButton(b)
-            rh.addWidget(b)
-            self.rb[key] = b
-            b.toggled.connect(self._sync)
-        self.rb[row["reply_status"] if row else "none"].setChecked(True)
-        # آخر أجل للرد مثل تاريخ المرجع: سنة وشهر جاهزان، واليوم فارغ
-        due_parts = (row["due_date"] if row else "").split("-")
-        self.ed_due_year = QLineEdit(
-            due_parts[0] if len(due_parts) == 3 else str(today.year))
-        self.ed_due_month = QLineEdit(
-            due_parts[1] if len(due_parts) == 3 else f"{today.month:02d}")
-        self.ed_due_day = QLineEdit(due_parts[2] if len(due_parts) == 3 else "")
-        for ed, ph, width in [(self.ed_due_year, "السنة", 70),
-                              (self.ed_due_month, "الشهر", 55),
-                              (self.ed_due_day, "اليوم", 55)]:
-            ed.setPlaceholderText(ph)
-            ed.setMaxLength(4 if ed is self.ed_due_year else 2)
-            ed.setFixedWidth(width)
-            ed.setAlignment(Qt.AlignCenter)
-        due_w = QWidget()
-        due_l = QHBoxLayout(due_w)
-        due_l.setContentsMargins(0, 0, 0, 0)
-        for lbl, ed in [("السنة", self.ed_due_year), ("الشهر", self.ed_due_month),
-                        ("اليوم", self.ed_due_day)]:
-            due_l.addWidget(QLabel(lbl))
-            due_l.addWidget(ed)
-        due_l.addStretch()
-        self.w_due = due_w
-        self.ed_rno = QLineEdit(row["reply_no"] if row else "")
-        self.ed_rno.setPlaceholderText("اختياري")
-        # تاريخ الرد مثل باقي التواريخ: سنة وشهر جاهزان، واليوم فارغ (اختياري)
-        rdate_parts = (row["reply_date"] if row else "").split("-")
-        self.ed_rdate_year = QLineEdit(
-            rdate_parts[0] if len(rdate_parts) == 3 else str(today.year))
-        self.ed_rdate_month = QLineEdit(
-            rdate_parts[1] if len(rdate_parts) == 3 else f"{today.month:02d}")
-        self.ed_rdate_day = QLineEdit(rdate_parts[2] if len(rdate_parts) == 3 else "")
-        for ed, ph, width in [(self.ed_rdate_year, "السنة", 70),
-                              (self.ed_rdate_month, "الشهر", 55),
-                              (self.ed_rdate_day, "اليوم", 55)]:
-            ed.setPlaceholderText(ph)
-            ed.setMaxLength(4 if ed is self.ed_rdate_year else 2)
-            ed.setFixedWidth(width)
-            ed.setAlignment(Qt.AlignCenter)
-        rdate_w = QWidget()
-        rdate_l = QHBoxLayout(rdate_w)
-        rdate_l.setContentsMargins(0, 0, 0, 0)
-        for lbl, ed in [("السنة", self.ed_rdate_year), ("الشهر", self.ed_rdate_month),
-                        ("اليوم", self.ed_rdate_day)]:
-            rdate_l.addWidget(QLabel(lbl))
-            rdate_l.addWidget(ed)
-        rdate_l.addStretch()
-        self.w_rdate = rdate_w
         self.sp_pages = QSpinBox()
         self.sp_pages.setRange(1, 500)
         self.sp_pages.setValue(row["pages"] if row else (scan_pages or 3))
@@ -391,7 +330,7 @@ class MailDialog(QDialog):
 
         f.addRow("رقم الصادر", self.lbl_num)
         f.addRow("تاريخ الإصدار", self.dt_recv)
-        f.addRow("المرسل إليه", sw)
+        f.addRow("المرسل إليهم", sw)
         f.addRow("المصلحة المعنية", self.cmb_dept)
         subject_w = QWidget()
         subject_l = QHBoxLayout(subject_w)
@@ -404,17 +343,8 @@ class MailDialog(QDialog):
             subject_l.addWidget(self.b_ocr)
         f.addRow("الموضوع", subject_w)
         f.addRow("الأهمية", self.cmb_imp)
-        f.addRow("نوع المراسلة", self.cmb_doc_type)
-        f.addRow("حالة الإرسال", self.cmb_dispatch)
-        f.addRow("طريقة الإرسال", self.cmb_dispatch_method)
-        f.addRow("تاريخ الإرسال", self.w_dispatch_date)
-        f.addRow("عدد المرفقات", self.sp_attachments)
-        f.addRow("مرجع المراسلة", self.w_refno)
-        f.addRow("تاريخ المرجع", self.w_ref)
-        f.addRow("الرد", rw)
-        f.addRow("آخر أجل للرد", self.w_due)
-        f.addRow("رقم الرد", self.ed_rno)
-        f.addRow("تاريخ الرد", self.w_rdate)
+        f.addRow("رقم المراسلة", self.w_refno)
+        f.addRow("تاريخ المراسلة", self.w_ref)
         f.addRow("ملاحظات", self.ed_notes)
         lay.addLayout(f)
 
@@ -439,10 +369,8 @@ class MailDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
-        self._fill_senders(row["sender_id"] if row else None)
+        self._fill_recipients(recipient_ids_of(row["id"]) if row else [])
         self._upd_num()
-        self._ready = True
-        self._sync()
 
     @staticmethod
     def _load_preview(ocr_source, row, thumbs):
@@ -494,12 +422,65 @@ class MailDialog(QDialog):
         return [self.thumb_strip.item(i).data(Qt.UserRole)
                 for i in range(self.thumb_strip.count())]
 
-    def _fill_senders(self, select_id=None):
-        self.cmb_sender.clear()
-        for r in senders_by_usage(select_id):
-            self.cmb_sender.addItem(r["name"], r["id"])
-        i = self.cmb_sender.findData(select_id) if select_id else -1
-        self.cmb_sender.setCurrentIndex(i)
+    def _fill_recipients(self, selected_ids=None):
+        selected = list(selected_ids or [])
+        self._selected_sender_ids = list(selected)
+        self.lst_senders.blockSignals(True)
+        self.lst_senders.clear()
+        for r in senders_by_usage(selected):
+            it = QListWidgetItem(f"{r['name']} ({r['category']})")
+            it.setData(Qt.UserRole, r["id"])
+            it.setData(Qt.UserRole + 1, r["name"])
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if r["id"] in selected else Qt.Unchecked)
+            self.lst_senders.addItem(it)
+        self.lst_senders.blockSignals(False)
+        self._filter_recipients(self.ed_sender_search.text())
+        self._upd_recipients_hint()
+
+    def _filter_recipients(self, text):
+        needle = normalize_arabic(text or "")
+        for i in range(self.lst_senders.count()):
+            it = self.lst_senders.item(i)
+            it.setHidden(bool(needle) and needle not in normalize_arabic(it.text()))
+
+    def _recipient_toggled(self, item):
+        sid = item.data(Qt.UserRole)
+        if item.checkState() == Qt.Checked:
+            if sid not in self._selected_sender_ids:
+                self._selected_sender_ids.append(sid)
+        elif sid in self._selected_sender_ids:
+            self._selected_sender_ids.remove(sid)
+        self._upd_recipients_hint()
+
+    def _upd_recipients_hint(self):
+        by_id = {}
+        for i in range(self.lst_senders.count()):
+            it = self.lst_senders.item(i)
+            by_id[it.data(Qt.UserRole)] = it.data(Qt.UserRole + 1)
+        names = [by_id[sid] for sid in self._selected_sender_ids if sid in by_id]
+        if names:
+            self.lbl_recipients_hint.setText(
+                f"المحددون ({len(names)}): {'، '.join(names)} — "
+                f"الرئيسي: {names[0]} (مجلد حفظ الملف).")
+        else:
+            self.lbl_recipients_hint.setText(
+                "أشّر على مرسل إليه واحد على الأقل؛ أول محدد هو الرئيسي "
+                "(مجلد حفظ الملف).")
+
+    def selected_sender_ids(self):
+        return list(self._selected_sender_ids)
+
+    def set_selected_sender_ids(self, ids):
+        wanted = list(dict.fromkeys(int(x) for x in ids if x))
+        self._selected_sender_ids = wanted
+        self.lst_senders.blockSignals(True)
+        for i in range(self.lst_senders.count()):
+            it = self.lst_senders.item(i)
+            it.setCheckState(Qt.Checked if it.data(Qt.UserRole) in wanted
+                             else Qt.Unchecked)
+        self.lst_senders.blockSignals(False)
+        self._upd_recipients_hint()
 
     def _rescan_file(self):
         if not self.row or not self.on_rescan:
@@ -516,7 +497,8 @@ class MailDialog(QDialog):
     def _new_sender(self):
         d = SenderDialog(self)
         if d.exec_() == QDialog.Accepted:
-            self._fill_senders(add_sender(d.values()))
+            new_id = add_sender(d.values())
+            self._fill_recipients([*self._selected_sender_ids, new_id])
 
     def _upd_num(self):
         if self.row:
@@ -548,6 +530,16 @@ class MailDialog(QDialog):
             self.ed_ref_day.setText(d)
         if fields.get("importance"):
             self.cmb_imp.setCurrentText(fields["importance"])
+        if fields.get("sender"):
+            needle = normalize_arabic(fields["sender"])
+            for i in range(self.lst_senders.count()):
+                it = self.lst_senders.item(i)
+                name = normalize_arabic(it.data(Qt.UserRole + 1))
+                if needle and (needle in name or name in needle):
+                    if it.data(Qt.UserRole) not in self._selected_sender_ids:
+                        self.set_selected_sender_ids(
+                            [*self._selected_sender_ids, it.data(Qt.UserRole)])
+                    break
         if not fields.get("subject"):
             excerpt = (text or "").strip()[:600] or "(نص فارغ)"
             QMessageBox.information(
@@ -562,10 +554,9 @@ class MailDialog(QDialog):
 
     def _apply_prefill(self):
         p = self.prefill or {}
-        if p.get("sender_id"):
-            i = self.cmb_sender.findData(p["sender_id"])
-            if i >= 0:
-                self.cmb_sender.setCurrentIndex(i)
+        ids = p.get("sender_ids") or ([p["sender_id"]] if p.get("sender_id") else [])
+        if ids:
+            self.set_selected_sender_ids(ids)
         if p.get("received_date"):
             self.dt_recv.setDate(QDate.fromString(p["received_date"], "yyyy-MM-dd"))
         if p.get("dept_id"):
@@ -590,59 +581,54 @@ class MailDialog(QDialog):
         except (TypeError, ValueError):
             return None
 
-    def _reply_date_value(self):
-        day = self.ed_rdate_day.text().strip()
-        if not day:
-            return ""
-        try:
-            return date(int(self.ed_rdate_year.text()), int(self.ed_rdate_month.text()),
-                        int(day)).isoformat()
-        except (TypeError, ValueError):
-            return None
-
-    def _due_date_value(self):
-        day = self.ed_due_day.text().strip()
-        if not day:
-            return ""
-        try:
-            return date(int(self.ed_due_year.text()), int(self.ed_due_month.text()),
-                        int(day)).isoformat()
-        except (TypeError, ValueError):
-            return None
-
     def _duplicate_ref(self):
-        """مراسلة سابقة لنفس المرسل إليه وبالرقم نفسه لمرجع المراسلة (تنبيه لا منع)."""
+        """مراسلة سابقة لأي من المرسل إليهم وبالرقم نفسه (تنبيه لا منع)."""
         ref = self._ref_no_value()
-        sender_id = self.cmb_sender.currentData()
-        if not ref or not sender_id:
+        if not ref or not self._selected_sender_ids:
             return None
         exclude = self.row["id"] if self.row else -1
         target = "".join(ref.split()).casefold()
+        marks = ",".join("?" * len(self._selected_sender_ids))
         with db() as c:
             rows = c.execute(
-                "SELECT id,seq,year,subject,received_date,ref_no FROM mail "
-                "WHERE sender_id=? AND id<>? AND TRIM(COALESCE(ref_no,''))<>'' "
-                "AND (deleted_at IS NULL OR deleted_at='')",
-                (sender_id, exclude)).fetchall()
+                "SELECT DISTINCT m.id,m.seq,m.year,m.subject,m.received_date,m.ref_no "
+                "FROM mail m LEFT JOIN mail_recipients mr ON mr.mail_id=m.id "
+                f"WHERE (m.sender_id IN ({marks}) OR mr.sender_id IN ({marks})) "
+                "AND m.id<>? AND TRIM(COALESCE(m.ref_no,''))<>'' "
+                "AND (m.deleted_at IS NULL OR m.deleted_at='')",
+                (*self._selected_sender_ids, *self._selected_sender_ids,
+                 exclude)).fetchall()
         for r in rows:
             if "".join((r["ref_no"] or "").split()).casefold() == target:
                 return r
         return None
 
-    def _sync(self):
-        if not getattr(self, "_ready", False):      # أثناء بناء النموذج
-            return
-        need, done = self.rb["need"].isChecked(), self.rb["done"].isChecked()
-        for w, show in [(self.w_due, need), (self.ed_rno, done), (self.w_rdate, done)]:
-            w.setVisible(show)
-            lb = self.form.labelForField(w)
-            if lb:
-                lb.setVisible(show)
+    def _duplicate_subject(self):
+        """مراسلة سابقة بنفس الموضوع وتشترك في مرسل إليه واحد على الأقل."""
+        subject = self.ed_subject.text().strip()
+        if not subject or not self._selected_sender_ids:
+            return None
+        exclude = self.row["id"] if self.row else -1
+        marks = ",".join("?" * len(self._selected_sender_ids))
+        with db() as c:
+            rows = c.execute(
+                "SELECT DISTINCT m.id,m.seq,m.year,m.subject,m.received_date "
+                "FROM mail m LEFT JOIN mail_recipients mr ON mr.mail_id=m.id "
+                f"WHERE (m.sender_id IN ({marks}) OR mr.sender_id IN ({marks})) "
+                "AND m.id<>? AND (m.deleted_at IS NULL OR m.deleted_at='')",
+                (*self._selected_sender_ids, *self._selected_sender_ids,
+                 exclude)).fetchall()
+        target = normalize_arabic(subject)
+        for r in rows:
+            if normalize_arabic(r["subject"]) == target:
+                return r
+        return None
 
     def _ok(self):
-        if not self.cmb_sender.currentData():
-            QMessageBox.warning(self, "مرسل إليه غير صحيح",
-                                "اختر المرسل إليه من القائمة، أو أضفه بزر +.")
+        if not self._selected_sender_ids:
+            QMessageBox.warning(self, "لم يُحدد مرسل إليه",
+                                "أشّر على مرسل إليه واحد على الأقل من القائمة، "
+                                "أو أضفه بزر +.")
             return
         if not self.ed_subject.text().strip():
             QMessageBox.warning(self, "بيانات ناقصة", "يرجى إدخال الموضوع.")
@@ -652,18 +638,10 @@ class MailDialog(QDialog):
                                 "السنة مرتبطة برقم الصادر واسم الملف، ويمكن التعديل داخل السنة نفسها فقط.")
             self.dt_recv.setDate(QDate.fromString(self.row["received_date"], "yyyy-MM-dd"))
             return
-        if self.rb["need"].isChecked() and self._due_date_value() is None:
-            QMessageBox.warning(self, "تاريخ غير صحيح",
-                                "تحقق من سنة وشهر ويوم آخر أجل للرد.")
-            return
-        if self.rb["done"].isChecked() and self._reply_date_value() is None:
-            QMessageBox.warning(self, "تاريخ غير صحيح",
-                                "تحقق من سنة وشهر ويوم تاريخ الرد، أو اترك اليوم فارغًا.")
-            return
         rd = self._ref_date_value()
         if rd is None:
             QMessageBox.warning(self, "تاريخ غير صحيح",
-                                "تحقق من سنة وشهر ويوم تاريخ المرجع.")
+                                "تحقق من سنة وشهر ويوم تاريخ المراسلة.")
             return
         if rd and rd > self.dt_recv.date().toString("yyyy-MM-dd") and QMessageBox.question(
                 self, "تنبيه", "تاريخ المراسلة بعد تاريخ الإصدار، هل أنت متأكد؟",
@@ -672,7 +650,7 @@ class MailDialog(QDialog):
         dup = self._duplicate_ref()
         if dup and QMessageBox.question(
                 self, "مراسلة مكررة",
-                f"يوجد للمرسل إليه نفسه مراسلة سابقة بنفس مرجع المراسلة: {dup['ref_no']}\n"
+                f"يوجد لأحد المرسل إليهم مراسلة سابقة بنفس رقم المراسلة: {dup['ref_no']}\n"
                 f"الصادر {dup['seq']}/{dup['year']} — بتاريخ {dup['received_date']}\n"
                 f"الموضوع: {dup['subject'] or '—'}\n\n"
                 "هل تريد حفظ هذه المراسلة رغم ذلك؟",
@@ -681,25 +659,14 @@ class MailDialog(QDialog):
         self.accept()
 
     def values(self):
-        st = next(k for k, b in self.rb.items() if b.isChecked())
         return dict(
             received_date=self.dt_recv.date().toString("yyyy-MM-dd"),
-            sender_id=self.cmb_sender.currentData(), dept_id=self.cmb_dept.currentData(),
-            subject=self.ed_subject.text().strip(), importance=self.cmb_imp.currentText(),
+            sender_id=self._selected_sender_ids[0] if self._selected_sender_ids else None,
+            sender_ids=list(self._selected_sender_ids),
+            dept_id=self.cmb_dept.currentData(),
+            subject=self.ed_subject.text().strip(),
+            importance=self.cmb_imp.currentText(),
             ref_no=self._ref_no_value(), ref_date=self._ref_date_value() or "",
-            reply_status=st,
-            due_date=(self._due_date_value() or "") if st == "need" else "",
-            reply_no=self.ed_rno.text().strip() if st == "done" else "",
-            reply_date=(self._reply_date_value() or "") if st == "done" else "",
-            doc_type=self.cmb_doc_type.currentText(),
-            dispatch_status=self.cmb_dispatch.currentText(),
-            dispatch_method=(self.cmb_dispatch_method.currentData() or ""
-                             if self.cmb_dispatch.currentText() != "لم تُرسل بعد"
-                             else ""),
-            dispatch_date=(opt_val(self.dt_dispatch)
-                           if self.cmb_dispatch.currentText() != "لم تُرسل بعد"
-                           else ""),
-            attachments_count=self.sp_attachments.value(),
             notes=self.ed_notes.toPlainText().strip(), pages=self.sp_pages.value())
 
 
@@ -767,9 +734,7 @@ class PageViewerDialog(QDialog):
 
 
 class DailyWelcomeDialog(QDialog):
-    """نافذة أول فتح في اليوم: تحية متغيرة وتذكير بآجال الرد القريبة."""
-
-    open_requested = pyqtSignal(int)
+    """نافذة أول فتح في اليوم: تحية متغيرة فقط."""
 
     GREETINGS = (
         "طاب يومك، وبالتوفيق في عملك.",
@@ -781,14 +746,12 @@ class DailyWelcomeDialog(QDialog):
         "يوم سعيد وعمل موفق بإذن الله.",
     )
 
-    def __init__(self, parent, reminders, now=None):
+    def __init__(self, parent, now=None):
         super().__init__(parent)
-        self.reminders = list(reminders)
         now = now or datetime.now()
-        self.setWindowTitle("تذكير اليوم")
-        self.setMinimumSize(760, 430)
+        self.setWindowTitle("أهلًا بك")
+        self.setMinimumSize(460, 180)
         lay = QVBoxLayout(self)
-
         if now.hour < 12:
             greeting = "صباح الخير"
         elif now.hour < 18:
@@ -800,78 +763,12 @@ class DailyWelcomeDialog(QDialog):
         self.lbl_greeting.setStyleSheet(
             "font-size:20px;font-weight:bold;color:#3C3489;")
         self.lbl_greeting.setWordWrap(True)
-        lay.addWidget(self.lbl_greeting)
-
-        if self.reminders:
-            self.lbl_summary = QLabel(
-                f"لديك {len(self.reminders)} مراسلة تتطلب ردًا، "
-                "متأخرة أو يحل أجلها خلال 7 أيام:")
-        else:
-            self.lbl_summary = QLabel(
-                "لا توجد مراسلات متأخرة أو يحل أجل ردها خلال 7 أيام.")
-        self.lbl_summary.setObjectName("sub")
-        self.lbl_summary.setWordWrap(True)
-        lay.addWidget(self.lbl_summary)
-
-        self.table = QTableWidget()
-        self.table.setLayoutDirection(Qt.RightToLeft)
-        self.table.setColumnCount(5)
-        self.table.setHorizontalHeaderLabels(
-            ["الرقم", "المرسل إليه", "الموضوع", "آخر أجل للرد", "الحالة"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for column, width in ((0, 90), (1, 190), (3, 125), (4, 125)):
-            self.table.setColumnWidth(column, width)
-        self.table.setRowCount(len(self.reminders))
-        today = now.date()
-        for r, m in enumerate(self.reminders):
-            try:
-                delta = (date.fromisoformat(m["due_date"]) - today).days
-            except (TypeError, ValueError):
-                delta = 0
-            if delta < 0:
-                status = f"متأخرة {abs(delta)} يوم"
-            elif delta == 0:
-                status = "اليوم"
-            elif delta == 1:
-                status = "غدًا"
-            else:
-                status = f"بعد {delta} أيام"
-            values = [f"{m['seq']}/{m['year']}", m["sender"], m["subject"],
-                      m["due_date"], status]
-            for c, value in enumerate(values):
-                it = QTableWidgetItem(str(value or "—"))
-                it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-                if c == 4 and delta <= 0:
-                    it.setForeground(Qt.red)
-                self.table.setItem(r, c, it)
-            self.table.item(r, 0).setData(Qt.UserRole, m["id"])
-        if self.reminders:
-            self.table.setCurrentCell(0, 0)
-        self.table.doubleClicked.connect(lambda _index: self._open_selected())
-        lay.addWidget(self.table, 1)
-
+        self.lbl_greeting.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.lbl_greeting, 1)
         buttons = QHBoxLayout()
-        self.b_open = QPushButton("فتح المراسلة")
-        self.b_open.setIcon(make_nav_icon("open"))
-        self.b_open.setIconSize(QSize(20, 20))
-        self.b_open.setObjectName("primary")
-        self.b_open.setEnabled(bool(self.reminders))
-        self.b_open.clicked.connect(self._open_selected)
-        b_close = QPushButton("إغلاق")
-        b_close.clicked.connect(self.accept)
-        buttons.addWidget(self.b_open)
         buttons.addStretch()
+        b_close = QPushButton("إغلاق")
+        b_close.setObjectName("primary")
+        b_close.clicked.connect(self.accept)
         buttons.addWidget(b_close)
         lay.addLayout(buttons)
-
-    def _open_selected(self):
-        row = self.table.currentRow()
-        if row < 0 or row >= len(self.reminders):
-            return
-        mail_id = self.table.item(row, 0).data(Qt.UserRole)
-        self.accept()
-        self.open_requested.emit(int(mail_id))

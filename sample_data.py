@@ -18,22 +18,22 @@ SAMPLE_SENDERS = [("وزارة المالية", "وزارة"), ("وزارة ال
                   ("دائرة المركز", "دوائر"), ("ولاية الجزائر", "ولايات")]
 SAMPLE_DEPTS = ["الأمانة العامة", "مصلحة المستخدمين", "مصلحة المالية والمحاسبة",
                 "مصلحة الوسائل العامة", "مصلحة التكوين"]
-# (قبل كم يوم، مرسل إليه، مصلحة، موضوع، أهمية، رد، أجل بالأيام من اليوم، رقم الرد، صفحات، ملف مفقود)
+# (قبل كم يوم، مرسل إليهم، مصلحة، موضوع، أهمية، صفحات، ملف مفقود)
 SAMPLE_MAILS = [
-    (2, 0, 0, "طلب بيانات الميزانية التقديرية", "مستعجل", "need", 5, "", 6, False),
-    (4, 3, 1, "دعوة لحضور اجتماع التنسيق السنوي", "عادي", "none", 0, "", 3, False),
-    (6, 5, 2, "إشعار بتسوية المستحقات المالية", "عادي", "need", 14, "", 4, False),
-    (10, 1, 0, "تقرير نشاط الثلاثي الثالث", "عادي", "done", 0, "88", 12, False),
-    (13, 4, 3, "قائمة الأشخاص المخول لهم بدخول المقر", "سري", "none", 0, "", 2, False),
-    (18, 0, 2, "كشف الرواتب الشهري", "عادي", "none", 0, "", 8, True),
-    (25, 2, 0, "تعليمة حول تنظيم الدوام في الأعياد", "مستعجل", "need", -3, "", 2, False),
-    (33, 6, 2, "استدعاء لدفع الاشتراكات", "عادي", "done", 0, "81", 5, False),
-    (41, 7, 4, "عرض خدمات الاتصال المؤسساتي", "عادي", "none", 0, "", 7, False),
-    (55, 3, 1, "طلب تقرير حول الحالة المدنية", "عادي", "done", 0, "74", 3, False),
-    (70, 5, 3, "رخصة استغلال الملك العمومي", "مستعجل", "need", 9, "", 5, False),
-    (95, 1, 0, "استبيان إحصائي سنوي", "عادي", "none", 0, "", 10, False),
-    (120, 2, 1, "مشروع قرار إعادة تنظيم المصالح", "سري", "done", 0, "60", 9, False),
-    (160, 0, 4, "دعوة لورشة التكوين المحاسبي", "عادي", "none", 0, "", 2, False),
+    (2, [0, 3], 0, "طلب بيانات الميزانية التقديرية", "مستعجل", 6, False),
+    (4, [3], 1, "دعوة لحضور اجتماع التنسيق السنوي", "عادي", 3, False),
+    (6, [5, 8], 2, "إشعار بتسوية المستحقات المالية", "عادي", 4, False),
+    (10, [1], 0, "تقرير نشاط الثلاثي الثالث", "عادي", 12, False),
+    (13, [4], 3, "قائمة الأشخاص المخول لهم بدخول المقر", "سري", 2, False),
+    (18, [0], 2, "كشف الرواتب الشهري", "عادي", 8, True),
+    (25, [2, 9], 0, "تعليمة حول تنظيم الدوام في الأعياد", "مستعجل", 2, False),
+    (33, [6], 2, "استدعاء لدفع الاشتراكات", "عادي", 5, False),
+    (41, [7], 4, "عرض خدمات الاتصال المؤسساتي", "عادي", 7, False),
+    (55, [3], 1, "طلب تقرير حول الحالة المدنية", "عادي", 3, False),
+    (70, [5], 3, "رخصة استغلال الملك العمومي", "مستعجل", 5, False),
+    (95, [1, 2], 0, "استبيان إحصائي سنوي", "عادي", 10, False),
+    (120, [2], 1, "مشروع قرار إعادة تنظيم المصالح", "سري", 9, False),
+    (160, [0], 4, "دعوة لورشة التكوين المحاسبي", "عادي", 2, False),
 ]
 
 
@@ -65,26 +65,20 @@ def seed_sample():
         dids.append(row["id"] if row else add_dept(nm))
 
     today = date.today()
-    for i, (ago, si, di, subj, imp, rep, due, rno, pages, missing) in enumerate(
+    for i, (ago, sis, di, subj, imp, pages, missing) in enumerate(
             sorted(SAMPLE_MAILS, key=lambda x: -x[0])):
         with db() as c:
             exists = c.execute(
                 "SELECT id FROM mail WHERE sender_id=? AND subject=?",
-                (sids[si], subj)).fetchone()
+                (sids[sis[0]], subj)).fetchone()
         if exists:
             continue
         recv = today - timedelta(days=ago)
-        v = dict(received_date=recv.isoformat(), sender_id=sids[si], dept_id=dids[di],
-                 subject=subj, importance=imp, reply_status=rep,
-                 due_date=(today + timedelta(days=due)).isoformat() if rep == "need" else "",
-                 reply_no=rno, reply_date=(recv + timedelta(days=3)).isoformat() if rep == "done" else "",
+        v = dict(received_date=recv.isoformat(), sender_id=sids[sis[0]],
+                 sender_ids=[sids[x] for x in sis], dept_id=dids[di],
+                 subject=subj, importance=imp,
                  ref_no=f"{100 + i * 7}/{recv.year}",
-                 ref_date=(recv - timedelta(days=4)).isoformat(), notes="",
-                 doc_type=["رسالة", "مذكرة", "محضر", "جدول إرسال"][i % 4],
-                 dispatch_status=["تم التسليم", "تم الإرسال", "لم تُرسل بعد"][i % 3],
-                 dispatch_method=["يدوي", "بريد", ""][i % 3],
-                 dispatch_date=(recv + timedelta(days=1)).isoformat() if i % 3 != 2 else "",
-                 attachments_count=i % 3)
+                 ref_date=(recv - timedelta(days=4)).isoformat(), notes="")
         mid = create_mail(v, pages)
         if missing:
             os.remove(full_path(get_mail(mid)["rel_path"]))

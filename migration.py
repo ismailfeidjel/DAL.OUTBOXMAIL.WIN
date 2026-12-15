@@ -5,7 +5,7 @@
 - قاعدة البيانات القديمة تُفتح للقراءة فقط (mode=ro) ولا تُعدَّل أبدًا.
 - الملفات القديمة تُنسخ فقط؛ لا تُنقل ولا تُحذف ولا تُستبدل.
 - إعادة التشغيل آمنة (idempotent) عبر جدول legacy_map وبصمة الملف SHA-256.
-- لا إعادة ترقيم صامتة: الرقم المكرر/غير الرقمي يبقى في مرجع المراسلة
+- لا إعادة ترقيم صامتة: الرقم المكرر/غير الرقمي يبقى في رقم المراسلة
   (ref_no) وتُضاف ملاحظة «رقم قديم: X» ويظهر في التقرير.
 - يُرحَّل إلى مخطط البريد الوارد المنسوخ نفسه دون تغيير واجهته:
   senders = المرسل إليهم، received_date = تاريخ الإصدار.
@@ -482,18 +482,17 @@ def execute_migration(plan, progress=None):
                 with db() as c:
                     cur = c.execute(
                         """INSERT INTO mail(year,seq,received_date,scan_date,
-                           sender_id,dept_id,subject,importance,reply_status,
-                           due_date,reply_no,reply_date,ref_no,ref_date,pages,
-                           rel_path,notes,doc_type,dispatch_status,
-                           dispatch_method,dispatch_date,attachments_count)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           sender_id,dept_id,subject,importance,ref_no,ref_date,
+                           pages,rel_path,notes)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (item["year"], item["seq"], item["issue_date"],
-                         scan_date, rid, None, item["subject"], "عادي", "none",
-                         "", "", "", item["legacy_number"] or "", "", pages,
-                         rel, full_notes, "أخرى",
-                         # السجلات القديمة كانت صادرة فعلًا؛ تُعلَّم «تم الإرسال»
-                         # دون طريقة/تاريخ لأنهما غير معروفين
-                         "تم الإرسال", "", "", 0))
+                         scan_date, rid, None, item["subject"], "عادي",
+                         item["legacy_number"] or "", "", pages,
+                         rel, full_notes))
+                    c.execute(
+                        "INSERT OR IGNORE INTO mail_recipients"
+                        "(mail_id,sender_id,position) VALUES(?,?,0)",
+                        (cur.lastrowid, rid))
                     new_id = cur.lastrowid
                     c.execute(
                         "INSERT INTO counters(year,last_seq) VALUES(?,?) "

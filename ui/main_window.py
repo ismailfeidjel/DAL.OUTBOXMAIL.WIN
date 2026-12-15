@@ -29,14 +29,13 @@ import paths
 from assets import LOGO_B64
 from config import (
     APP_NAME, CATEGORIES, IMP_COLORS, INTERNAL_PDF_READER, MISSING_COL,
-    MONTHS_AR, NEED_BG, PLURAL,
-    REPLY, REPLY_COLORS
+    MONTHS_AR, PLURAL
 )
 from database import db, get_setting, set_setting
 from paths import archive_disk_info, format_bytes, full_path, open_path, unique_rel
 from pdf_tools import IMPORT_EXTENSIONS, import_file_info, make_import_writer
 from repository import (
-    create_mail, current_year_counts, due_reply_reminders, get_mail,
+    create_mail, current_year_counts, get_mail,
     pending_ocr, purge_expired_trash, query_mails, restore_mail,
     set_ocr_result, trash_mail, update_mail
 )
@@ -76,12 +75,11 @@ class _OcrQueueWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    COLS = ["الرقم", "تاريخ الإصدار", "مرجع المراسلة", "المرسل إليه",
-            "الموضوع", "تاريخ المرجع", "الرد", "الملاحظة"]
+    COLS = ["الرقم", "تاريخ الإصدار", "رقم المراسلة", "المرسل إليهم",
+            "الموضوع", "تاريخ المراسلة", "الملاحظة"]
     SENDER_COL = 3
-    REPLY_COL = 6
-    NOTE_COL = 7
-    COLUMN_WIDTHS = [56, 108, 112, 178, 350, 108, 178, 260]
+    NOTE_COL = 6
+    COLUMN_WIDTHS = [56, 108, 112, 250, 350, 118, 260]
     # نقطة صغيرة بجانب الموضوع للاستعجال والسرية فقط (العادي بلا علامة)
     IMPORTANCE_DOTS = {"مستعجل": "#D64545", "سري": "#2C2C2A"}
 
@@ -90,7 +88,6 @@ class MainWindow(QMainWindow):
         self.cat = None
         self.child_sender_id = None
         self.sender_filter_ids = set()
-        self.reply_filter_statuses = set()
         self.current_id = None
         self.unlock_until = None
         self._building = False
@@ -182,32 +179,20 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
-        headers = ["الرقم", "السنة", "تاريخ الإصدار", "المرسل إليه", "التصنيف",
-                   "الموضوع", "نوع المراسلة", "المصلحة المعنية", "الأهمية",
-                   "حالة الإرسال", "طريقة الإرسال", "تاريخ الإرسال",
-                   "عدد المرفقات", "مرجع المراسلة", "تاريخ المرجع",
-                   "حالة الرد", "آخر أجل للرد", "رقم الرد", "تاريخ الرد",
+        headers = ["الرقم", "السنة", "تاريخ الإصدار", "المرسل إليهم", "التصنيف",
+                   "الموضوع", "المصلحة المعنية", "الأهمية",
+                   "رقم المراسلة", "تاريخ المراسلة",
                    "عدد الصفحات", "تاريخ المسح", "الملاحظة", "مسار الملف"]
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(headers)
                 for m in rows:
-                    def _v(key, default=""):
-                        try:
-                            value = m[key]
-                        except (IndexError, KeyError):
-                            return default
-                        return default if value is None else value
                     writer.writerow([
-                        m["seq"], m["year"], m["received_date"], m["sender"],
-                        m["cat"], m["subject"], _v("doc_type", "رسالة"),
-                        m["dept"] or "", m["importance"],
-                        _v("dispatch_status", "لم تُرسل بعد"),
-                        _v("dispatch_method"), _v("dispatch_date"),
-                        int(_v("attachments_count", 0) or 0),
-                        m["ref_no"], m["ref_date"], REPLY[m["reply_status"]],
-                        m["due_date"], m["reply_no"], m["reply_date"],
+                        m["seq"], m["year"], m["received_date"],
+                        m["senders"] or m["sender"], m["cats"] or m["cat"],
+                        m["subject"], m["dept"] or "", m["importance"],
+                        m["ref_no"], m["ref_date"],
                         m["pages"], m["scan_date"], m["notes"], m["rel_path"]])
         except OSError as exc:
             QMessageBox.warning(self, "تعذّر التصدير", str(exc))
@@ -220,41 +205,9 @@ class MainWindow(QMainWindow):
         if get_setting("last_daily_welcome_date") == today:
             return False
         set_setting("last_daily_welcome_date", today)
-        dialog = DailyWelcomeDialog(self, due_reply_reminders(days=7))
-        dialog.open_requested.connect(self._open_reminder_mail)
+        dialog = DailyWelcomeDialog(self)
         dialog.exec_()
         return True
-
-    def _open_reminder_mail(self, mail_id):
-        """يُظهر المراسلة المختارة من التذكير ثم يفتح ملفها."""
-        m = get_mail(mail_id)
-        if not m:
-            return
-        self.cat = None
-        self.child_sender_id = None
-        self.sender_filter_ids = set()
-        self.reply_filter_statuses = set()
-        self._nav_current = "cat:"
-        if "cat:" in self.nav_buttons:
-            self.nav_buttons["cat:"].setChecked(True)
-        self.stack.setCurrentIndex(0)
-        self._set_side_panel_open(self._side_panel_open)
-        self.search.blockSignals(True)
-        self.search.clear()
-        self.search.blockSignals(False)
-        self._highlight_delegate.set_query("")
-        self._reload_filters()
-        self.cmb_year.blockSignals(True)
-        self.cmb_year.setCurrentIndex(max(0, self.cmb_year.findData(m["year"])))
-        self.cmb_year.blockSignals(False)
-        self.cmb_month.blockSignals(True)
-        self.cmb_month.setCurrentIndex(0)
-        self.cmb_month.blockSignals(False)
-        self._rebuild_child_tabs()
-        self._update_header_filter_state()
-        self._refresh_all(mail_id)
-        self.current_id = mail_id
-        self._open_pdf()
 
     # ── بناء الواجهة ─────────────────────────────────────────────────────────
     def _build_ui(self):
@@ -295,7 +248,7 @@ class MainWindow(QMainWindow):
             lambda checked: self._set_side_panel_open(checked))
         h.addWidget(self.b_side_panel)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("بحث برقم الصادر أو الموضوع أو المرسل إليه")
+        self.search.setPlaceholderText("بحث برقم الصادر أو الموضوع أو المرسل إليهم")
         self.search.setFixedWidth(300)
         self.search.textChanged.connect(self._search_changed)
         h.addWidget(self.search)
@@ -467,8 +420,8 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setMaximumSectionSize(150)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         hh = ExcelFilterHeader(self.table)
-        hh.filter_columns = {self.SENDER_COL, self.REPLY_COL}
-        hh.centered_columns = {0, self.SENDER_COL, self.REPLY_COL}
+        hh.filter_columns = {self.SENDER_COL}
+        hh.centered_columns = {0, self.SENDER_COL}
         hh.sortable_columns = {1, 5}
         hh.filter_clicked.connect(self._open_header_filter)
         hh.clear_sort_requested.connect(self._clear_sort)
@@ -524,7 +477,7 @@ class MainWindow(QMainWindow):
         dl.setContentsMargins(12, 12, 12, 12)
         dl.setSpacing(8)
 
-        # شارتا الاستعجال وحالة الرد والأيقونات في صف واحد
+        # شارة الاستعجال والأيقونات في صف واحد
         title_row = QHBoxLayout()
         title_row.setSpacing(6)
         self.d_importance = QLabel("—")
@@ -535,14 +488,6 @@ class MainWindow(QMainWindow):
         self.d_importance.setMaximumWidth(78)
         self.d_importance.setToolTip("درجة الاستعجال")
         title_row.addWidget(self.d_importance)
-        self.d_reply_status = QLabel("—")
-        self.d_reply_status.setAlignment(Qt.AlignCenter)
-        self.d_reply_status.setWordWrap(True)
-        self.d_reply_status.setFixedHeight(28)
-        self.d_reply_status.setMinimumWidth(82)
-        self.d_reply_status.setMaximumWidth(104)
-        self.d_reply_status.setToolTip("حالة الرد")
-        title_row.addWidget(self.d_reply_status)
         title_row.addStretch()
         self.b_open = QPushButton()
         self.b_open.setIcon(make_nav_icon("open"))
@@ -605,13 +550,9 @@ class MainWindow(QMainWindow):
         form.setHorizontalSpacing(10)
         form.setVerticalSpacing(5)
         self.dv = {}
-        detail_fields = [("sender", "المرسل إليه"), ("dept", "المصلحة المعنية"),
+        detail_fields = [("sender", "المرسل إليهم"), ("dept", "المصلحة المعنية"),
                          ("received", "تاريخ الإصدار"), ("subject", "الموضوع"),
-                         ("doctype", "نوع المراسلة"), ("dispatch", "حالة الإرسال"),
-                         ("attachments", "عدد المرفقات"),
-                         ("refno", "مرجع المراسلة"), ("refdate", "تاريخ المرجع"),
-                         ("reply", "حالة الرد"),
-                         ("due", "آخر أجل للرد"), ("rinfo", "بيانات الرد"),
+                         ("refno", "رقم المراسلة"), ("refdate", "تاريخ المراسلة"),
                          ("notes", "الملاحظة"),
                          ("scan", "تاريخ المسح"), ("path", "مسار الملف")]
         for index, (key, lbl) in enumerate(detail_fields):
@@ -978,13 +919,13 @@ class MainWindow(QMainWindow):
                        for column in range(len(self.COLS))],
         }
         try:
-            set_setting("mail_grid_columns_v1", json.dumps(data))
+            set_setting("mail_grid_columns_v2", json.dumps(data))
         except Exception:
             pass
 
     def _restore_column_preferences(self):
         try:
-            data = json.loads(get_setting("mail_grid_columns_v1", "") or "{}")
+            data = json.loads(get_setting("mail_grid_columns_v2", "") or "{}")
         except (TypeError, ValueError):
             return
         if not isinstance(data, dict):
@@ -1163,7 +1104,6 @@ class MainWindow(QMainWindow):
                 "WHERE deleted_at IS NULL OR deleted_at='' ORDER BY year DESC")]
             sender_ids = {r["id"] for r in c.execute("SELECT id FROM senders")}
         self.sender_filter_ids &= sender_ids
-        self.reply_filter_statuses &= set(REPLY)
         current_year = date.today().year
         if current_year not in years:
             years = sorted([*years, current_year], reverse=True)
@@ -1196,8 +1136,6 @@ class MainWindow(QMainWindow):
         active = set()
         if self.sender_filter_ids:
             active.add(self.SENDER_COL)
-        if self.reply_filter_statuses:
-            active.add(self.REPLY_COL)
         header.active_filters = active
         header.viewport().update()
 
@@ -1210,8 +1148,6 @@ class MainWindow(QMainWindow):
             self.sender_filter_ids = set()
             self.child_sender_id = None
             self._rebuild_child_tabs()
-        elif column == self.REPLY_COL:
-            self.reply_filter_statuses = set()
         else:
             return
         self._update_header_filter_state()
@@ -1236,7 +1172,8 @@ class MainWindow(QMainWindow):
         if column == self.SENDER_COL:
             _total, _by_cat, by_sender = current_year_counts()
             with db() as c:
-                usage = ("LEFT JOIN mail m ON m.sender_id=s.id "
+                usage = ("LEFT JOIN mail_recipients mr ON mr.sender_id=s.id "
+                         "LEFT JOIN mail m ON m.id=mr.mail_id "
                          "AND (m.deleted_at IS NULL OR m.deleted_at='') ")
                 if self.cat:
                     rows = c.execute(
@@ -1255,10 +1192,6 @@ class MainWindow(QMainWindow):
                        for r in rows]
             selected = self.sender_filter_ids or {value for value, _ in options}
             title = "تصفية المرسل إليه"
-        elif column == self.REPLY_COL:
-            options = [(key, label) for key, label in REPLY.items()]
-            selected = self.reply_filter_statuses or {value for value, _ in options}
-            title = "تصفية الرد"
         else:
             return
         if not options:
@@ -1273,11 +1206,8 @@ class MainWindow(QMainWindow):
         values = popup.selected_values()
         if len(values) == len(options):
             values = set()       # تحديد الكل = بلا تصفية، مثل Excel
-        if column == self.SENDER_COL:
-            self.sender_filter_ids = values
-            self._rebuild_child_tabs()
-        else:
-            self.reply_filter_statuses = values
+        self.sender_filter_ids = values
+        self._rebuild_child_tabs()
         self._update_header_filter_state()
         self._load_table()
 
@@ -1438,7 +1368,6 @@ class MainWindow(QMainWindow):
             cat=self.cat, year=self.cmb_year.currentData(),
             month=self.cmb_month.currentData(),
             text=self.search.text().strip(),
-            reply_statuses=self.reply_filter_statuses,
             sender_ids=self.sender_filter_ids)
         self._current_rows = rows
         t = self.table
@@ -1465,7 +1394,6 @@ class MainWindow(QMainWindow):
         t.clearSpans()
         t.setRowCount(len(display_rows))
         self._separator_rows = set()
-        n_need = 0
         for r, (kind, m) in enumerate(display_rows):
             if kind == "separator":
                 item = QTableWidgetItem(m)
@@ -1484,8 +1412,6 @@ class MainWindow(QMainWindow):
                 t.setRowHeight(r, 30)
                 self._separator_rows.add(r)
                 continue
-            need = m["reply_status"] == "need"
-            n_need += need
             missing = not os.path.exists(full_path(m["rel_path"]))
 
             def cell(text, center=False, number=False, colors=None, tooltip=""):
@@ -1502,15 +1428,8 @@ class MainWindow(QMainWindow):
                 if colors:
                     it.setBackground(QBrush(QColor(colors[0])))
                     it.setForeground(QBrush(QColor(colors[1])))
-                elif need:
-                    it.setBackground(QBrush(QColor(NEED_BG)))
                 return it
 
-            rtxt = "—" if m["reply_status"] == "none" else REPLY[m["reply_status"]]
-            if m["reply_status"] == "need" and m["due_date"]:
-                rtxt += f" (\u200e{m['due_date']}\u200e)"
-            if m["reply_status"] == "done" and m["reply_no"]:
-                rtxt += f" {m['reply_no']}"
             missing_tip = ("⚠ ملف PDF مفقود — تحقق من مجلد الأرشيف"
                            if missing else "")
             cells = [
@@ -1519,10 +1438,9 @@ class MainWindow(QMainWindow):
                      tooltip=missing_tip),
                 cell(m["received_date"], True),
                 cell(m["ref_no"] or "—", True),
-                cell(m["sender"], tooltip=m["sender"]),
+                cell(m["senders"] or m["sender"], tooltip=m["senders"] or m["sender"]),
                 cell(m["subject"], tooltip=m["subject"]),
                 cell(m["ref_date"] or "—", True),
-                cell(rtxt, True),   # عمود الرد يأخذ لون السطر نفسه
                 cell(m["notes"] or "", tooltip=m["notes"] or ""),
             ]
             # رقم الصادر: بارز دائمًا، وأحمر عند فقدان الملف
@@ -1531,7 +1449,7 @@ class MainWindow(QMainWindow):
             cells[0].setFont(seq_font)
             if not missing:
                 cells[0].setForeground(QBrush(QColor("#3C3489")))
-            for c in (0, self.SENDER_COL, self.REPLY_COL):
+            for c in (0, self.SENDER_COL):
                 cells[c].setTextAlignment(Qt.AlignCenter)
             # التواريخ بلون هادئ حتى يبقى التركيز على الموضوع
             for c in (1, 5):
@@ -1553,7 +1471,7 @@ class MainWindow(QMainWindow):
         t.blockSignals(False)
         hh.setSortIndicator(sec, order)
         self._fit_grid_columns()      # wrap داخل العرض المتاح وطول الصف حسب المحتوى
-        self.lbl_info.setText(f"{len(rows)} مراسلة، منها {n_need} تتطلب رد")
+        self.lbl_info.setText(f"{len(rows)} مراسلة")
         self.lbl_empty.setVisible(not rows)
         if not rows:
             self._position_empty()
@@ -1640,38 +1558,21 @@ class MainWindow(QMainWindow):
         if not has:
             for v in self.dv.values():
                 v.setText("—")
-            for badge in (self.d_importance, self.d_reply_status):
-                badge.setText("—")
-                badge.setStyleSheet(
-                    "background:#F1EFE8;color:#5F5E5A;border-radius:6px;"
-                    "font-weight:bold;font-size:12px;")
+            self.d_importance.setText("—")
+            self.d_importance.setStyleSheet(
+                "background:#F1EFE8;color:#5F5E5A;border-radius:6px;"
+                "font-weight:bold;font-size:12px;")
             self.lbl_pages_text.setText("عدد الصفحات: —")
             return
-        rinfo = " / ".join(x for x in (m["reply_no"], m["reply_date"]) if x) or "—"
         path_parts = m["rel_path"].replace("/", "\\").split("\\")
         escaped = [part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                    .replace("-", "-<wbr>") for part in path_parts]
         path_text = '<div dir="ltr" align="left">' + "\\<wbr>".join(escaped) + "</div>"
-        def _mv(key, default=""):
-            try:
-                value = m[key]
-            except (IndexError, KeyError):
-                return default
-            return default if value is None else value
-        dispatch_text = _mv("dispatch_status", "لم تُرسل بعد") or "لم تُرسل بعد"
-        dispatch_extra = " / ".join(
-            x for x in (_mv("dispatch_method"), _mv("dispatch_date")) if x)
-        if dispatch_extra:
-            dispatch_text += f" ({dispatch_extra})"
         vals = dict(
-            sender=f"{m['sender']} ({m['cat']})", dept=m["dept"] or "—",
+            sender=m["senders_with_cat"] or f"{m['sender']} ({m['cat']})",
+            dept=m["dept"] or "—",
             received=m["received_date"], subject=m["subject"],
-            doctype=_mv("doc_type", "رسالة") or "رسالة",
-            dispatch=dispatch_text,
-            attachments=str(int(_mv("attachments_count", 0) or 0)),
             refno=m["ref_no"] or "—", refdate=m["ref_date"] or "—",
-            reply=REPLY[m["reply_status"]],
-            due=m["due_date"] or "—", rinfo=rinfo,
             notes=m["notes"] or "—", scan=m["scan_date"], path=path_text)
         for k, v in vals.items():
             self.dv[k].setText(v)
@@ -1679,11 +1580,6 @@ class MainWindow(QMainWindow):
         self.d_importance.setText(m["importance"])
         self.d_importance.setStyleSheet(
             f"background:{bg};color:{fg};border-radius:6px;font-weight:bold;"
-            "font-size:12px;padding:0 6px;")
-        rbg, rfg = REPLY_COLORS[m["reply_status"]]
-        self.d_reply_status.setText(REPLY[m["reply_status"]])
-        self.d_reply_status.setStyleSheet(
-            f"background:{rbg};color:{rfg};border-radius:6px;font-weight:bold;"
             "font-size:12px;padding:0 6px;")
         self.lbl_pages_text.setText(f"عدد الصفحات: {m['pages']}")
 

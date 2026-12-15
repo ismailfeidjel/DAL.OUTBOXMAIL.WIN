@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS mail(
     dispatch_method TEXT DEFAULT '', dispatch_date TEXT DEFAULT '',
     attachments_count INTEGER NOT NULL DEFAULT 0,
     UNIQUE(year, seq));
+CREATE TABLE IF NOT EXISTS mail_recipients(
+    mail_id INTEGER NOT NULL REFERENCES mail(id) ON DELETE CASCADE,
+    sender_id INTEGER NOT NULL REFERENCES senders(id),
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(mail_id, sender_id));
+CREATE INDEX IF NOT EXISTS idx_mail_recipients_sender
+    ON mail_recipients(sender_id);
 """
 # أعمدة تُضاف تلقائيًا للقواعد القديمة (Migration): (جدول، عمود، تعريف)
 MIGRATIONS = [
@@ -114,6 +121,10 @@ def init_db():
             cols = [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]
             if col not in cols:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        # تعبئة جدول المرسل إليهم المتعددين من المرسل الرئيسي القديم.
+        c.execute(
+            "INSERT OR IGNORE INTO mail_recipients(mail_id,sender_id,position) "
+            "SELECT id,sender_id,0 FROM mail WHERE sender_id IS NOT NULL")
         for old, new in CATEGORY_MIGRATION.items():
             c.execute("UPDATE senders SET category=? WHERE category=?", (new, old))
         # تعبئة اسم مجلدات المرسل إليهم القدامى مع منع تصادم الأسماء بعد التنظيف.

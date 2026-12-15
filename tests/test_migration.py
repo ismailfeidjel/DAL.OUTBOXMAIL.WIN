@@ -175,8 +175,9 @@ def main():
           and mails["ملف يتيم"]["seq"] == 20)
     check("counter at max", repo.next_seq(2024) == 21,
           str(repo.next_seq(2024)))
-    check("dispatch marked sent",
-          all(r["dispatch_status"] == "تم الإرسال" for r in mails.values()))
+    check("join rows created",
+          all(repo.recipient_ids_of(r["id"]) == [r["sender_id"]]
+              for r in mails.values()))
 
     # ── إعادة التشغيل: لا تكرار ───────────────────────────────────────────────
     plan2, summary2 = migration.run_migration(old_db, old_root, new_root,

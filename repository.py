@@ -28,6 +28,65 @@ TRASH_DAYS = 30
 ACTIVE_MAIL_SQL = "(m.deleted_at IS NULL OR m.deleted_at='')"
 
 
+def _has_recipients(c):
+    return c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='mail_recipients'").fetchone() is not None
+
+
+def _recipients_select(c):
+    """أعمدة المرسل إليهم مجمّعة، مع رجوع آمن لقاعدة لم تُحدَّث بعد (وضع الاطلاع)."""
+    if _has_recipients(c):
+        return (
+            "(SELECT GROUP_CONCAT(name, '، ') FROM ("
+            "SELECT s2.name AS name FROM mail_recipients mr "
+            "JOIN senders s2 ON s2.id=mr.sender_id WHERE mr.mail_id=m.id "
+            "ORDER BY mr.position)) AS senders, "
+            "(SELECT GROUP_CONCAT(name_cat, '، ') FROM ("
+            "SELECT s2.name || ' (' || s2.category || ')' AS name_cat "
+            "FROM mail_recipients mr JOIN senders s2 ON s2.id=mr.sender_id "
+            "WHERE mr.mail_id=m.id ORDER BY mr.position)) AS senders_with_cat, "
+            "(SELECT GROUP_CONCAT(category, '، ') FROM ("
+            "SELECT s2.category AS category FROM mail_recipients mr "
+            "JOIN senders s2 ON s2.id=mr.sender_id WHERE mr.mail_id=m.id "
+            "ORDER BY mr.position)) AS cats, "
+            "(SELECT GROUP_CONCAT(sender_id) FROM ("
+            "SELECT mr.sender_id AS sender_id FROM mail_recipients mr "
+            "WHERE mr.mail_id=m.id ORDER BY mr.position)) AS sender_ids")
+    return ("s.name AS senders, s.name || ' (' || s.category || ')' AS senders_with_cat, "
+            "s.category AS cats, CAST(m.sender_id AS TEXT) AS sender_ids")
+
+
+def recipient_ids_of(mail_id):
+    with db() as c:
+        if _has_recipients(c):
+            ids = [r["sender_id"] for r in c.execute(
+                "SELECT sender_id FROM mail_recipients WHERE mail_id=? "
+                "ORDER BY position", (mail_id,))]
+            if ids:
+                return ids
+        row = c.execute("SELECT sender_id FROM mail WHERE id=?",
+                        (mail_id,)).fetchone()
+    return [row["sender_id"]] if row and row["sender_id"] else []
+
+
+def _sync_recipients(c, mail_id, sender_ids):
+    if not _has_recipients(c):
+        return
+    c.execute("DELETE FROM mail_recipients WHERE mail_id=?", (mail_id,))
+    for pos, sid in enumerate(sender_ids):
+        c.execute("INSERT OR IGNORE INTO mail_recipients(mail_id,sender_id,position) "
+                  "VALUES(?,?,?)", (mail_id, sid, pos))
+
+
+def _values_sender_ids(v):
+    ids = [int(x) for x in (v.get("sender_ids") or []) if x]
+    if not ids and v.get("sender_id"):
+        ids = [int(v["sender_id"])]
+    # إزالة التكرار مع حفظ ترتيب التحديد (الأول هو الرئيسي)
+    return list(dict.fromkeys(ids))
+
+
 def normalize_arabic_with_map(text):
     """تطبيع عربي للبحث مع خريطة من كل حرف مطبّع إلى موضعه في النص الأصلي."""
     chars, positions = [], []
@@ -155,12 +214,15 @@ def rename_sender_folder(sender_id, old_name, new_name):
 
 def create_mail(v, pages, writer=None):
     """ينشئ سجلًا جديدًا. writer(path, seq, year) يكتب ملف PDF الحقيقي (من المسح)،
-    وإن لم يُعطَ يُنشأ ملف تجريبي."""
+    وإن لم يُعطَ يُنشأ ملف تجريبي. أول مرسل إليه محدد هو الرئيسي (مجلد الملف)."""
+    sender_ids = _values_sender_ids(v)
+    if not sender_ids:
+        raise ValueError("اختر مرسلًا إليه واحدًا على الأقل.")
     year = int(v["received_date"][:4])
     seq = next_seq(year)
     with db() as c:
         sender = c.execute("SELECT name,folder_name FROM senders WHERE id=?",
-                           (v["sender_id"],)).fetchone()
+                           (sender_ids[0],)).fetchone()
         folder_name = sender["folder_name"] or safe_name(sender["name"])
         rel = unique_rel(rel_path_for(folder_name, year, seq, v["subject"]))
         fp = full_path(rel)
@@ -170,18 +232,15 @@ def create_mail(v, pages, writer=None):
             else:
                 make_placeholder_pdf(fp, pages, f"Sample Mail {seq}-{year}")
             cur = c.execute(
-                """INSERT INTO mail(year,seq,received_date,scan_date,sender_id,dept_id,subject,importance,
-                   reply_status,due_date,reply_no,reply_date,ref_no,ref_date,pages,rel_path,notes,
-                   doc_type,dispatch_status,dispatch_method,dispatch_date,attachments_count)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (year, seq, v["received_date"], datetime.now().strftime("%Y-%m-%d %H:%M"),
-                 v["sender_id"], v["dept_id"], v["subject"], v["importance"], v["reply_status"],
-                 v["due_date"], v["reply_no"], v["reply_date"], v["ref_no"], v["ref_date"],
-                 pages, rel, v["notes"],
-                 v.get("doc_type") or "رسالة",
-                 v.get("dispatch_status") or "لم تُرسل بعد",
-                 v.get("dispatch_method") or "", v.get("dispatch_date") or "",
-                 int(v.get("attachments_count") or 0)))
+                """INSERT INTO mail(year,seq,received_date,scan_date,sender_id,dept_id,
+                   subject,importance,ref_no,ref_date,pages,rel_path,notes)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (year, seq, v["received_date"],
+                 datetime.now().strftime("%Y-%m-%d %H:%M"),
+                 sender_ids[0], v["dept_id"], v["subject"], v["importance"],
+                 v["ref_no"], v["ref_date"], pages, rel, v["notes"]))
+            mail_id = cur.lastrowid
+            _sync_recipients(c, mail_id, sender_ids)
             c.execute("INSERT INTO counters(year,last_seq) VALUES(?,?) "
                       "ON CONFLICT(year) DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)",
                       (year, seq))
@@ -192,27 +251,30 @@ def create_mail(v, pages, writer=None):
                 except OSError:
                     pass
             raise
-        return cur.lastrowid
+        return mail_id
 
 
 def update_mail(mail_id, v):
-    """تعديل مراسلة: ينقل الملف أو يعيد تسميته عند تغيير المرسل إليه أو الموضوع."""
+    """تعديل مراسلة. تغيير المرسل الرئيسي لا ينقل الملف؛ إعادة التسمية عند
+    تغيير الموضوع فقط، داخل المجلد نفسه."""
+    sender_ids = _values_sender_ids(v)
+    if not sender_ids:
+        raise ValueError("اختر مرسلًا إليه واحدًا على الأقل.")
     with db() as c:
         old = c.execute("SELECT * FROM mail WHERE id=?", (mail_id,)).fetchone()
         if old is None or old["deleted_at"]:
             raise ValueError("المراسلة غير موجودة أو موجودة في سلة المحذوفات.")
-        sender = c.execute("SELECT name,folder_name FROM senders WHERE id=?",
-                           (v["sender_id"],)).fetchone()
-    folder_name = sender["folder_name"] or safe_name(sender["name"])
-    new_rel = rel_path_for(folder_name, old["year"], old["seq"], v["subject"])
     rel = old["rel_path"]
     moved_from = moved_to = None
+    folder_part = re.split(r"[\/]+", rel or "")[0] if rel else ""
+    new_rel = rel_path_for(folder_part, old["year"], old["seq"], v["subject"]) \
+        if folder_part else rel
     if new_rel != rel:
         op = full_path(rel)
         if os.path.exists(op):
             target = unique_rel(new_rel)
             os.makedirs(os.path.dirname(full_path(target)), exist_ok=True)
-            shutil.move(op, full_path(target))       # قد يرفع PermissionError
+            shutil.move(op, full_path(target))
             moved_from, moved_to = op, full_path(target)
             rel = target
         else:
@@ -220,17 +282,12 @@ def update_mail(mail_id, v):
     try:
         with db() as c:
             c.execute(
-                """UPDATE mail SET received_date=?,sender_id=?,dept_id=?,subject=?,importance=?,
-                   reply_status=?,due_date=?,reply_no=?,reply_date=?,ref_no=?,ref_date=?,
-                   rel_path=?,notes=?,doc_type=?,dispatch_status=?,dispatch_method=?,
-                   dispatch_date=?,attachments_count=? WHERE id=?""",
-                (v["received_date"], v["sender_id"], v["dept_id"], v["subject"], v["importance"],
-                 v["reply_status"], v["due_date"], v["reply_no"], v["reply_date"], v["ref_no"],
-                 v["ref_date"], rel, v["notes"],
-                 v.get("doc_type") or "رسالة",
-                 v.get("dispatch_status") or "لم تُرسل بعد",
-                 v.get("dispatch_method") or "", v.get("dispatch_date") or "",
-                 int(v.get("attachments_count") or 0), mail_id))
+                """UPDATE mail SET received_date=?,sender_id=?,dept_id=?,subject=?,
+                   importance=?,ref_no=?,ref_date=?,rel_path=?,notes=? WHERE id=?""",
+                (v["received_date"], sender_ids[0], v["dept_id"], v["subject"],
+                 v["importance"], v["ref_no"], v["ref_date"], rel, v["notes"],
+                 mail_id))
+            _sync_recipients(c, mail_id, sender_ids)
     except Exception:
         if moved_from and moved_to and os.path.exists(moved_to):
             try:
@@ -245,50 +302,54 @@ def get_mail(mail_id, include_deleted=False):
     deleted_filter = "" if include_deleted else f" AND {ACTIVE_MAIL_SQL}"
     with db() as c:
         return c.execute(
-            f"""SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept FROM mail m
-               JOIN senders s ON s.id=m.sender_id LEFT JOIN departments d ON d.id=m.dept_id
+            f"""SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept,
+               {_recipients_select(c)} FROM mail m
+               JOIN senders s ON s.id=m.sender_id
+               LEFT JOIN departments d ON d.id=m.dept_id
                WHERE m.id=?{deleted_filter}""", (mail_id,)).fetchone()
 
 
-def query_mails(cat=None, year=None, month=None, reply=None, sender_id=None,
-                need_only=False, text="", date_from="", date_to="",
-                reply_statuses=None, sender_ids=None):
-    sql = ("SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept FROM mail m "
-           "JOIN senders s ON s.id=m.sender_id LEFT JOIN departments d ON d.id=m.dept_id "
-           f"WHERE {ACTIVE_MAIL_SQL}")
-    a = []
-    if cat:
-        sql += " AND s.category=?"; a.append(cat)
-    if year:
-        sql += " AND m.year=?"; a.append(year)
-    if month:
-        sql += " AND substr(m.received_date,6,2)=?"; a.append(f"{month:02d}")
-    if reply:
-        sql += " AND m.reply_status=?"; a.append(reply)
-    if reply_statuses:
-        values = list(reply_statuses)
-        sql += f" AND m.reply_status IN ({','.join('?' * len(values))})"
-        a += values
-    if sender_id:
-        sql += " AND m.sender_id=?"; a.append(sender_id)
-    if sender_ids:
-        values = list(sender_ids)
-        sql += f" AND m.sender_id IN ({','.join('?' * len(values))})"
-        a += values
-    if need_only:
-        sql += " AND m.reply_status='need'"
-    if date_from:
-        sql += " AND m.received_date>=?"; a.append(date_from)
-    if date_to:
-        sql += " AND m.received_date<=?"; a.append(date_to)
-    sql += " ORDER BY m.received_date DESC, m.seq DESC"
+def query_mails(cat=None, year=None, month=None, sender_id=None,
+                text="", date_from="", date_to="", sender_ids=None):
     with db() as c:
+        has_mr = _has_recipients(c)
+        sql = (f"SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept, "
+               f"{_recipients_select(c)} FROM mail m "
+               "JOIN senders s ON s.id=m.sender_id "
+               "LEFT JOIN departments d ON d.id=m.dept_id "
+               f"WHERE {ACTIVE_MAIL_SQL}")
+        a = []
+        if cat:
+            if has_mr:
+                sql += (" AND EXISTS (SELECT 1 FROM mail_recipients mr "
+                        "JOIN senders s2 ON s2.id=mr.sender_id "
+                        "WHERE mr.mail_id=m.id AND s2.category=?)")
+            else:
+                sql += " AND s.category=?"
+            a.append(cat)
+        if year:
+            sql += " AND m.year=?"; a.append(year)
+        if month:
+            sql += " AND substr(m.received_date,6,2)=?"; a.append(f"{month:02d}")
+        ids = list(sender_ids) if sender_ids else ([sender_id] if sender_id else [])
+        if ids:
+            marks = ",".join("?" * len(ids))
+            if has_mr:
+                sql += (f" AND EXISTS (SELECT 1 FROM mail_recipients mr "
+                        f"WHERE mr.mail_id=m.id AND mr.sender_id IN ({marks}))")
+            else:
+                sql += f" AND m.sender_id IN ({marks})"
+            a += ids
+        if date_from:
+            sql += " AND m.received_date>=?"; a.append(date_from)
+        if date_to:
+            sql += " AND m.received_date<=?"; a.append(date_to)
+        sql += " ORDER BY m.received_date DESC, m.seq DESC"
         rows = c.execute(sql, a).fetchall()
     terms = normalize_arabic(text).split()
     if terms:
         def matches(row):
-            keys = ["seq", "subject", "sender", "ref_no", "notes", "doc_type",
-                    "dispatch_status", "dispatch_method"]
+            keys = ["seq", "subject", "senders", "ref_no", "notes"]
             if row["importance"] != "سري":
                 keys.append("ocr_text")
             haystack = normalize_arabic(" ".join(str(row[key] or "") for key in keys))
@@ -297,41 +358,56 @@ def query_mails(cat=None, year=None, month=None, reply=None, sender_id=None,
     return rows
 
 
-def need_counts():
-    with db() as c:
-        rows = c.execute("SELECT s.category AS cat, COUNT(*) AS n FROM mail m JOIN senders s "
-                         "ON s.id=m.sender_id WHERE m.reply_status='need' "
-                         f"AND {ACTIVE_MAIL_SQL} GROUP BY s.category").fetchall()
-    return {r["cat"]: r["n"] for r in rows}
-
-
 def current_year_counts(year=None):
-    """عدد مراسلات السنة الحالية: الكلي، وحسب الصنف، وحسب المرسل إليه."""
+    """عدد مراسلات السنة: الكلي (مراسلات)، وحسب الصنف والمرسل إليه
+    (كل مرسل إليه يُحسب مرة في المراسلة الواحدة)."""
     year = year or date.today().year
     with db() as c:
-        rows = c.execute(
-            "SELECT s.category AS cat, m.sender_id AS sender_id, COUNT(*) AS n "
-            "FROM mail m JOIN senders s ON s.id=m.sender_id "
-            f"WHERE m.year=? AND {ACTIVE_MAIL_SQL} "
-            "GROUP BY s.category, m.sender_id", (year,)).fetchall()
+        total = c.execute(
+            f"SELECT COUNT(*) AS n FROM mail m WHERE m.year=? AND {ACTIVE_MAIL_SQL}",
+            (year,)).fetchone()["n"]
+        if _has_recipients(c):
+            rows = c.execute(
+                "SELECT s.category AS cat, mr.sender_id AS sender_id, COUNT(*) AS n "
+                "FROM mail m JOIN mail_recipients mr ON mr.mail_id=m.id "
+                "JOIN senders s ON s.id=mr.sender_id "
+                f"WHERE m.year=? AND {ACTIVE_MAIL_SQL} "
+                "GROUP BY s.category, mr.sender_id", (year,)).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT s.category AS cat, m.sender_id AS sender_id, COUNT(*) AS n "
+                "FROM mail m JOIN senders s ON s.id=m.sender_id "
+                f"WHERE m.year=? AND {ACTIVE_MAIL_SQL} "
+                "GROUP BY s.category, m.sender_id", (year,)).fetchall()
     by_cat, by_sender = {}, {}
     for r in rows:
         by_cat[r["cat"]] = by_cat.get(r["cat"], 0) + r["n"]
         by_sender[r["sender_id"]] = r["n"]
-    return sum(by_cat.values()), by_cat, by_sender
+    return total, by_cat, by_sender
+
+
+def _select_ids(select_id):
+    if isinstance(select_id, (list, tuple, set)):
+        ids = [int(x) for x in select_id if x]
+        return ids or [-1]
+    return [select_id or -1]
 
 
 def senders_by_usage(select_id=None):
     """المرسل إليهم مرتبون بالأكثر استعمالًا، ثم بالاسم عند التساوي."""
     with db() as c:
+        if _has_recipients(c):
+            join = ("LEFT JOIN mail_recipients mr ON mr.sender_id=s.id "
+                    "LEFT JOIN mail m ON m.id=mr.mail_id AND " + ACTIVE_MAIL_SQL)
+        else:
+            join = f"LEFT JOIN mail m ON m.sender_id=s.id AND {ACTIVE_MAIL_SQL}"
         return c.execute(
-            f"""SELECT s.id, s.name, COUNT(m.id) AS usage_count
-                FROM senders s
-                LEFT JOIN mail m ON m.sender_id=s.id AND {ACTIVE_MAIL_SQL}
-                WHERE s.active=1 OR s.id=?
-                GROUP BY s.id, s.name
+            f"""SELECT s.id, s.name, s.category, COUNT(m.id) AS usage_count
+                FROM senders s {join}
+                WHERE s.active=1 OR s.id IN ({",".join("?" * len(_select_ids(select_id)))})
+                GROUP BY s.id, s.name, s.category
                 ORDER BY usage_count DESC, s.name COLLATE NOCASE""",
-            (select_id or -1,)).fetchall()
+            _select_ids(select_id)).fetchall()
 
 
 def _mail_row(mail_id):
@@ -376,7 +452,8 @@ def list_trash():
     """مراسلات سلة المحذوفات، الأحدث حذفًا أولًا."""
     with db() as c:
         return c.execute(
-            """SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept
+            f"""SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept,
+               {_recipients_select(c)}
                FROM mail m JOIN senders s ON s.id=m.sender_id
                LEFT JOIN departments d ON d.id=m.dept_id
                WHERE m.deleted_at IS NOT NULL AND m.deleted_at<>''
@@ -439,6 +516,8 @@ def permanently_delete_mail(mail_id):
         os.replace(path, staged_path)
     try:
         with db() as c:
+            if _has_recipients(c):
+                c.execute("DELETE FROM mail_recipients WHERE mail_id=?", (mail_id,))
             c.execute("DELETE FROM mail WHERE id=? AND deleted_at<>''", (mail_id,))
     except Exception:
         if staged_path and os.path.exists(staged_path):
@@ -467,20 +546,6 @@ def purge_expired_trash(days=TRASH_DAYS, now=None):
         except Exception as e:
             errors.append(str(e))
     return purged, errors
-
-
-def due_reply_reminders(days=7, today=None):
-    """مراسلات تتطلب ردًا: المتأخرة والتي يحل أجلها خلال الأيام القادمة."""
-    start = today or date.today()
-    limit = (start + timedelta(days=days)).isoformat()
-    with db() as c:
-        return c.execute(
-            f"""SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept
-                FROM mail m JOIN senders s ON s.id=m.sender_id
-                LEFT JOIN departments d ON d.id=m.dept_id
-                WHERE {ACTIVE_MAIL_SQL} AND m.reply_status='need'
-                  AND TRIM(COALESCE(m.due_date,''))<>'' AND m.due_date<=?
-                ORDER BY m.due_date, m.seq""", (limit,)).fetchall()
 
 
 def set_ocr_result(mail_id, text, status):

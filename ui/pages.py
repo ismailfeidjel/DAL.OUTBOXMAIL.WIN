@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
 )
 
 import paths
-from config import APP_NAME, MONTHS_AR, REPLY, SCAN_DEFAULTS, SEED_SAMPLE, SIMULATE_SCANNER
+from config import APP_NAME, MONTHS_AR, SCAN_DEFAULTS, SEED_SAMPLE, SIMULATE_SCANNER
 from database import db, get_setting
 from importer import import_senders, read_sender_import_file
 from paths import archive_disk_info, format_bytes, open_path, safe_name
@@ -53,9 +53,18 @@ class SendersPage(QWidget):
 
     def refresh(self):
         with db() as c:
-            rows = c.execute("SELECT s.*, (SELECT COUNT(*) FROM mail WHERE sender_id=s.id "
-                             "AND (deleted_at IS NULL OR deleted_at='')) AS n "
-                             "FROM senders s ORDER BY s.category, s.name").fetchall()
+            has_mr = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='mail_recipients'").fetchone()
+            count_sql = (
+                "(SELECT COUNT(*) FROM mail_recipients mr JOIN mail m "
+                "ON m.id=mr.mail_id WHERE mr.sender_id=s.id "
+                "AND (m.deleted_at IS NULL OR m.deleted_at=''))" if has_mr else
+                "(SELECT COUNT(*) FROM mail WHERE sender_id=s.id "
+                "AND (deleted_at IS NULL OR deleted_at=''))")
+            rows = c.execute(
+                f"SELECT s.*, {count_sql} AS n FROM senders s "
+                "ORDER BY s.category, s.name").fetchall()
         self.t.setRowCount(len(rows))
         for r, s in enumerate(rows):
             cells = [item(s["name"]), item(s["category"], True), item(s["phone"]),
@@ -150,6 +159,11 @@ class SendersPage(QWidget):
         with db() as c:
             linked = c.execute("SELECT COUNT(*) AS n FROM mail WHERE sender_id=?",
                                (sid,)).fetchone()["n"]
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                         "AND name='mail_recipients'").fetchone():
+                linked = max(linked, c.execute(
+                    "SELECT COUNT(*) AS n FROM mail_recipients WHERE sender_id=?",
+                    (sid,)).fetchone()["n"])
         if linked > 0:
             QMessageBox.information(self, "لا يمكن الحذف",
                                     "هذا المرسل إليه مرتبط بمراسلات، ولا تُحذف.\nيمكنك إيقافها بزر «إيقاف / تفعيل».")
@@ -315,7 +329,7 @@ class TrashPage(QWidget):
                 deleted_text = deleted.strftime("%Y-%m-%d %H:%M")
             except (TypeError, ValueError):
                 deleted_text, remaining_text = m["deleted_at"] or "—", "—"
-            cells = [item(f"{m['seq']}/{m['year']}", True), item(m["sender"]),
+            cells = [item(f"{m['seq']}/{m['year']}", True), item(m["senders"] or m["sender"]),
                      item(m["subject"]), item(deleted_text, True),
                      item(remaining_text, True)]
             for c, it in enumerate(cells):
@@ -395,24 +409,12 @@ class StatsPage(QWidget):
         lay.addLayout(top)
         row = QHBoxLayout()
         self.lbl = {}
-        for key in ("need", "none", "done"):
+        for key in ("total", "recipients", "depts"):
             self.lbl[key] = QLabel()
             self.lbl[key].setObjectName("stat")
             self.lbl[key].setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             row.addWidget(self.lbl[key])
         lay.addLayout(row)
-        row2 = QHBoxLayout()
-        self.lbl_dispatch = {}
-        for key in ("لم تُرسل بعد", "تم الإرسال", "تم التسليم"):
-            self.lbl_dispatch[key] = QLabel()
-            self.lbl_dispatch[key].setObjectName("stat")
-            self.lbl_dispatch[key].setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            row2.addWidget(self.lbl_dispatch[key])
-        lay.addLayout(row2)
-        self.lbl_types = QLabel()
-        self.lbl_types.setObjectName("sub")
-        self.lbl_types.setWordWrap(True)
-        lay.addWidget(self.lbl_types)
         body = QHBoxLayout()
         self.t_month = make_table(["الشهر", "العدد", ""])
         self.t_month.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
@@ -442,33 +444,45 @@ class StatsPage(QWidget):
         y = self.cmb_year.currentData()
         if y is None:
             return
+        active = "(m.deleted_at IS NULL OR m.deleted_at='')"
         with db() as c:
-            st = {r["reply_status"]: r["n"] for r in c.execute(
-                "SELECT reply_status, COUNT(*) AS n FROM mail WHERE year=? "
-                "AND (deleted_at IS NULL OR deleted_at='') GROUP BY reply_status", (y,))}
+            total = c.execute(
+                f"SELECT COUNT(*) AS n FROM mail m WHERE m.year=? AND {active}",
+                (y,)).fetchone()["n"]
+            has_mr = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='mail_recipients'").fetchone()
+            if has_mr:
+                recipients = c.execute(
+                    "SELECT COUNT(DISTINCT mr.sender_id) AS n FROM mail m "
+                    "JOIN mail_recipients mr ON mr.mail_id=m.id "
+                    f"WHERE m.year=? AND {active}", (y,)).fetchone()["n"]
+                top = c.execute(
+                    "SELECT s.name, COUNT(*) AS n FROM mail m "
+                    "JOIN mail_recipients mr ON mr.mail_id=m.id "
+                    "JOIN senders s ON s.id=mr.sender_id "
+                    f"WHERE m.year=? AND {active} "
+                    "GROUP BY s.id ORDER BY n DESC LIMIT 8", (y,)).fetchall()
+            else:
+                recipients = c.execute(
+                    f"SELECT COUNT(DISTINCT m.sender_id) AS n FROM mail m "
+                    f"WHERE m.year=? AND {active}", (y,)).fetchone()["n"]
+                top = c.execute(
+                    "SELECT s.name, COUNT(*) AS n FROM mail m "
+                    "JOIN senders s ON s.id=m.sender_id "
+                    f"WHERE m.year=? AND {active} "
+                    "GROUP BY s.id ORDER BY n DESC LIMIT 8", (y,)).fetchall()
+            depts = c.execute(
+                f"SELECT COUNT(DISTINCT m.dept_id) AS n FROM mail m "
+                f"WHERE m.year=? AND {active} AND m.dept_id IS NOT NULL",
+                (y,)).fetchone()["n"]
             mon = {int(r["m"]): r["n"] for r in c.execute(
-                "SELECT substr(received_date,6,2) AS m, COUNT(*) AS n FROM mail WHERE year=? "
-                "AND (deleted_at IS NULL OR deleted_at='') GROUP BY m", (y,))}
-            top = c.execute("SELECT s.name, COUNT(*) AS n FROM mail m JOIN senders s ON s.id=m.sender_id "
-                            "WHERE m.year=? AND (m.deleted_at IS NULL OR m.deleted_at='') "
-                            "GROUP BY s.id ORDER BY n DESC LIMIT 8", (y,)).fetchall()
-        for k in ("need", "none", "done"):
-            self.lbl[k].setText(f"{REPLY[k]}\n{st.get(k, 0)}")
-        with db() as c:
-            disp = {r["dispatch_status"]: r["n"] for r in c.execute(
-                "SELECT dispatch_status, COUNT(*) AS n FROM mail WHERE year=? "
-                "AND (deleted_at IS NULL OR deleted_at='') "
-                "GROUP BY dispatch_status", (y,))}
-            types = c.execute(
-                "SELECT doc_type, COUNT(*) AS n FROM mail WHERE year=? "
-                "AND (deleted_at IS NULL OR deleted_at='') "
-                "GROUP BY doc_type ORDER BY n DESC", (y,)).fetchall()
-        for k, label in self.lbl_dispatch.items():
-            label.setText(f"{k}\n{disp.get(k, 0)}")
-        self.lbl_types.setText(
-            "حسب نوع المراسلة: " + ("، ".join(
-                f"{r['doc_type'] or 'رسالة'} ({r['n']})" for r in types)
-                or "لا مراسلات"))
+                "SELECT substr(received_date,6,2) AS m, COUNT(*) AS n FROM mail "
+                "WHERE year=? AND (deleted_at IS NULL OR deleted_at='') "
+                "GROUP BY m", (y,))}
+        self.lbl["total"].setText(f"المراسلات\n{total}")
+        self.lbl["recipients"].setText(f"المرسل إليهم\n{recipients}")
+        self.lbl["depts"].setText(f"المصالح\n{depts}")
         mx = max(mon.values()) if mon else 1
         self.t_month.setRowCount(12)
         for m in range(12):
