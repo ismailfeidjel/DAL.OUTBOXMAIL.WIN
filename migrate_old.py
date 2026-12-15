@@ -29,15 +29,20 @@ def _cli(args):
         if args.report:
             with open(args.report, "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f)
-                w.writerow(["old_id", "old_number", "subject", "recipient",
-                            "action", "flags", "new_number", "legacy_number",
-                            "source_file"])
+                w.writerow(["old_id", "old_number", "subject", "old_recipient",
+                            "mapped_recipients", "recipient_categories",
+                            "mapping_action", "action", "flags", "new_number",
+                            "seq", "ref_no", "source_file"])
                 for item in plan["items"] + plan["orphans"]:
                     w.writerow([item["old_id"], item["raw_number"],
-                                item["subject"], item["recipient"],
+                                item["subject"], item.get("old_recipient", ""),
+                                " + ".join(n for n, _c in item["recipients"]),
+                                " + ".join(c for _n, c in item["recipients"]),
+                                item["mapping_action"],
                                 item["action"], ";".join(item["flags"]),
                                 f"{item['seq']}/{item['year']}" if item["seq"] else "",
-                                item["legacy_number"], item["source_file"]])
+                                item["seq"], item["ref_no"],
+                                item["source_file"]])
             print(f"تقرير المعاينة: {args.report}")
         return 0
     print(f"\nاستُورد: {summary['imported']}   تُخطي: {summary['skipped']}   "

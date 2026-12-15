@@ -1,6 +1,6 @@
 """
 اختبار الترحيل من البرنامج القديم ببيانات اصطناعية تغطي:
-PDF عادي، JPEG، TIFF متعدد الإطارات، ملف مفقود، رقم مكرر، رقم غير رقمي،
+PDF عادي، JPEG، TIFF متعدد الإطارات، ملف مفقود، رقم مراسلة مكرر وغير رقمي،
 مرسل إليه فارغ، مسار قديم من جهاز آخر (نُقل المجلد)، ملف يتيم،
 وإعادة التشغيل دون تكرار، وبقاء القديم دون أي تغيير.
 التشغيل:  python tests/test_migration.py
@@ -118,8 +118,9 @@ def main():
           and plan["totals"]["orphans_to_import"] == 1, str(plan["totals"]))
     check("dry-run flags",
           counts.get("missing_file") == 1
-          and counts.get("duplicate_number") == 1
-          and counts.get("non_numeric_number") == 1
+          and counts.get("repeated_ref_number") == 2
+          and "duplicate_number" not in counts
+          and "non_numeric_number" not in counts
           and counts.get("image_to_pdf") == 2
           and counts.get("empty_recipient") == 1
           and counts.get("moved_file_found") == 1
@@ -136,13 +137,15 @@ def main():
     check("report exists", os.path.isfile(summary["report_path"]))
     with open(summary["report_path"], encoding="utf-8-sig") as f:
         report = f.read()
-    check("report lists flags", "duplicate_number" in report
+    check("report lists flags", "repeated_ref_number" in report
           and "missing_file" in report and "orphan" in report)
 
     mails = {r["subject"]: r for r in repo.query_mails()}
     check("9 mails in register", len(mails) == 9, str(len(mails)))
     normal = mails["طلب تجهيزات"]
-    check("normal pdf copied", normal["seq"] == 1 and normal["pages"] == 2
+    check("normal pdf copied", normal["seq"] == 1
+          and normal["ref_no"] == "1/2024"
+          and normal["ref_date"] == "2024-08-01" and normal["pages"] == 2
           and os.path.isfile(paths.full_path(normal["rel_path"])))
     check("month date noted", normal["received_date"] == "2024-08-01"
           and "التاريخ القديم: أوت 2024" in normal["notes"], normal["notes"])
@@ -161,19 +164,20 @@ def main():
           and not os.path.exists(paths.full_path(missing["rel_path"]))
           and "ملف مفقود" in missing["notes"])
     dup = mails["نسخة أخرى"]
-    check("duplicate number legacy kept", dup["ref_no"] == "1"
-          and dup["seq"] != 1 and "رقم قديم: 1" in dup["notes"],
+    check("duplicate ref kept, seq is old id", dup["ref_no"] == "1/2024"
+          and dup["seq"] == 5 and "رقم قديم" not in dup["notes"],
           f"seq={dup['seq']} ref={dup['ref_no']}")
     nonnum = mails["رسالة خاصة"]
-    check("non-numeric legacy kept", nonnum["ref_no"] == "أ-12"
-          and nonnum["seq"] >= 1)
+    check("non-numeric ref kept, seq is old id",
+          nonnum["ref_no"] == "أ-12/2024" and nonnum["seq"] == 6)
     check("empty recipient placeholder",
           mails["بدون مرسل"]["sender"] == "غير معروف")
     check("moved file found", mails["مراسلة منقولة"]["rel_path"] != ""
           and os.path.isfile(paths.full_path(mails["مراسلة منقولة"]["rel_path"])))
-    check("orphan imported", "ملف يتيم" in mails
-          and mails["ملف يتيم"]["seq"] == 20)
-    check("counter at max", repo.next_seq(2024) == 21,
+    check("orphan imported, ref from folder, seq allocated",
+          "ملف يتيم" in mails and mails["ملف يتيم"]["seq"] == 9
+          and mails["ملف يتيم"]["ref_no"] == "20/2024")
+    check("counter after max old id", repo.next_seq(2024) == 10,
           str(repo.next_seq(2024)))
     check("join rows created",
           all(repo.recipient_ids_of(r["id"]) == [r["sender_id"]]
@@ -237,6 +241,81 @@ def main():
         capture_output=True, text=True)
     check("CLI dry-run works", out.returncode == 0
           and "معاينة فقط" in out.stdout, out.stdout + out.stderr)
+
+    # ── جدول مقابلة المرسل إليهم المعتمد ─────────────────────────────────────
+    tmp2 = tempfile.mkdtemp(prefix="out_dal_map_")
+    old2_root = os.path.join(tmp2, "old")
+    new2_root = os.path.join(tmp2, "new")
+    os.makedirs(old2_root)
+    # فئة اختارها المستخدم مسبقًا لا تُستبدل
+    paths.setup_paths(new2_root)
+    from database import init_db
+    init_db()
+    repo.add_sender({"name": "ولاية المسيلة", "category": "مؤسسات",
+                     "address": "", "phone": "", "notes": ""})
+    map_rows = [
+        ("1", "إلى كل الدوائر", "كل الدوائر"),
+        ("2", "إلى الوالي", "والي المسيلة"),
+        ("3", "قائمة دوائر", "بوسعادة امجدل"),
+        ("4", "ست دوائر", "06دوائر"),
+        ("5", "جهة خارج الجدول", "جهة جديدة"),
+    ]
+    old2_db = os.path.join(tmp2, "outgoing_mail.db")
+    conn = sqlite3.connect(old2_db)
+    conn.execute("""CREATE TABLE mail(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT, subject TEXT,
+        recipient TEXT, year INTEGER, month INTEGER, scan_date TEXT,
+        folder_path TEXT, file_name TEXT, notes TEXT)""")
+    for num, subj, recip in map_rows:
+        folder = os.path.join(old2_root, f"{num}_{subj}")
+        os.makedirs(folder)
+        make_placeholder_pdf(os.path.join(folder, f"{num}.pdf"), 1,
+                             f"Map {num} {subj}")
+        conn.execute("INSERT INTO mail(number,subject,recipient,year,month,"
+                     "scan_date,folder_path,file_name) VALUES(?,?,?,?,?,?,?,?)",
+                     (num, subj, recip, 2025, 1, "2025-01-01 10:00",
+                      folder, f"{num}.pdf"))
+    conn.commit(); conn.close()
+    mplan, msummary = migration.run_migration(old2_db, old2_root, new2_root)
+    print(migration.format_plan(mplan)); print(msummary)
+    check("mapping counts", mplan["counts"].get("recipient_expanded") == 1
+          and mplan["counts"].get("recipient_split") == 1
+          and mplan["counts"].get("recipient_merged") == 1
+          and mplan["counts"].get("recipient_not_expanded") == 1
+          and mplan["counts"].get("recipient_unmapped") == 1
+          and mplan["counts"].get("category_conflict") == 1,
+          str(mplan["counts"]))
+    mmails = {r["subject"]: r for r in repo.query_mails()}
+    from database import db as _db
+    with _db() as c:
+        cats = {r["name"]: r["category"] for r in
+                c.execute("SELECT name, category FROM senders")}
+        n_senders = c.execute("SELECT COUNT(*) n FROM senders").fetchone()["n"]
+    check("expanded to 8 dairas",
+          len(repo.recipient_ids_of(mmails["إلى كل الدوائر"]["id"])) == 8
+          and mmails["إلى كل الدوائر"]["sender"] == "دائرة بوسعادة")
+    check("split into named dairas",
+          len(repo.recipient_ids_of(mmails["قائمة دوائر"]["id"])) == 2)
+    check("alias merged, user category kept",
+          mmails["إلى الوالي"]["sender"] == "ولاية المسيلة"
+          and cats["ولاية المسيلة"] == "مؤسسات")
+    check("06 not expanded", mmails["ست دوائر"]["sender"] == "06دوائر"
+          and len(repo.recipient_ids_of(mmails["ست دوائر"]["id"])) == 1
+          and cats["06دوائر"] == "دوائر")
+    check("unmapped created in other", cats.get("جهة جديدة") == "أخرى")
+    check("canonical categories", cats.get("دائرة أمجدل") == "دوائر")
+    with open(msummary["report_path"], encoding="utf-8-sig") as f:
+        mreport = f.read()
+    check("report mapping columns", "old_recipient" in mreport
+          and "mapped_recipients" in mreport and "كل الدوائر" in mreport
+          and "دائرة الخبانة" in mreport)
+    _p, msummary2 = migration.run_migration(old2_db, old2_root, new2_root)
+    with _db() as c:
+        n_senders2 = c.execute("SELECT COUNT(*) n FROM senders").fetchone()["n"]
+    check("mapping re-run idempotent", msummary2["imported"] == 0
+          and n_senders2 == n_senders and len(repo.query_mails()) == 5,
+          f"{msummary2} senders {n_senders}->{n_senders2}")
+
 
     print("\nFAILED STEPS:", ", ".join(FAILED) if FAILED else "none")
     return 1 if FAILED else 0

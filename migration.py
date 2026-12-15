@@ -5,8 +5,9 @@
 - قاعدة البيانات القديمة تُفتح للقراءة فقط (mode=ro) ولا تُعدَّل أبدًا.
 - الملفات القديمة تُنسخ فقط؛ لا تُنقل ولا تُحذف ولا تُستبدل.
 - إعادة التشغيل آمنة (idempotent) عبر جدول legacy_map وبصمة الملف SHA-256.
-- لا إعادة ترقيم صامتة: الرقم المكرر/غير الرقمي يبقى في رقم المراسلة
-  (ref_no) وتُضاف ملاحظة «رقم قديم: X» ويظهر في التقرير.
+- الترقيم بقرار إسماعيل: id القديم المتواصل هو الرقم التسلسلي (seq)،
+  والرقم القديم هو رقم المراسلة (ref_no بصيغة الرقم/السنة) ويُحفظ كما هو
+  ولو تكرر أو كان غير رقمي (مثل 859-858). لا إعادة ترقيم إطلاقًا.
 - يُرحَّل إلى مخطط البريد الوارد المنسوخ نفسه دون تغيير واجهته:
   senders = المرسل إليهم، received_date = تاريخ الإصدار.
 - معاينة (dry-run) قبل أي كتابة، وتقرير CSV بكل سجل وما حدث له.
@@ -36,8 +37,8 @@ EMPTY_SUBJECT = "بدون موضوع"
 FLAG_LABELS = {
     "ready": "جاهز",
     "missing_file": "ملف مفقود (يُستورد السجل بدونه)",
-    "duplicate_number": "رقم مكرر (يُحفظ الرقم القديم ويُعطى رقم حر)",
-    "non_numeric_number": "رقم غير رقمي (يُحفظ ويُعطى رقم حر)",
+    "repeated_ref_number": "رقم مراسلة مكرر في القديم (معلومة فقط، يُحفظ كما هو)",
+    "seq_conflict": "الرقم التسلسلي (id القديم) مستعمل أصلًا في البرنامج الجديد",
     "image_to_pdf": "صورة تُحوَّل إلى PDF",
     "already_migrated": "مرحّل سابقًا (يُتخطى)",
     "duplicate_hash": "ملف مطابق لملف مرحّل (يُتخطى)",
@@ -47,10 +48,109 @@ FLAG_LABELS = {
     "invalid_date": "تاريخ قديم غير صالح (استُعمل تاريخ المسح)",
     "moved_file_found": "وُجد الملف في مكان مختلف عن المسار القديم",
     "conversion_failed": "فشل تحويل الصورة (نُسخ الأصل كما هو)",
+    "recipient_merged": "اسم مرسل إليه دُمج في الاسم المعتمد",
+    "recipient_expanded": "وُسّع إلى كل الدوائر الثماني",
+    "recipient_split": "قُسّم اسم مكتوب كقائمة دوائر",
+    "recipient_unmapped": "مرسل إليه غير موجود في جدول المقابلة (يُنشأ في «أخرى»)",
+    "recipient_not_expanded": "لم يُوسَّع (غير معروف أي دوائر بالضبط)",
+    "category_conflict": "فئة موجودة مختلفة لم تُستبدل",
     "error": "خطأ",
 }
 
-_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+# ── جدول مقابلة المرسل إليهم (معتمد من إسماعيل، 15 ديسمبر 2026) ─────────────
+# من قاعدة البرنامج القديم الحقيقية: 49 صيغة كتابة -> 21 مرسلًا إليه معتمدًا.
+# كل الدوائر/رؤساء الدوائر تُوسَّع إلى الدوائر الثماني بسطور صريحة،
+# والأسماء المكتوبة كقائمة دوائر تُقسَّم، و«06دوائر» لا تُوسَّع لعدم معرفة
+# أي ست دوائر هي. أي اسم مستقبلي خارج الجدول يُنشأ في «أخرى» ويُعلَّم.
+DAIRAS = ["دائرة بوسعادة", "دائرة سيدي عامر", "دائرة بن سرور", "دائرة أمجدل",
+          "دائرة عين الملح", "دائرة أولاد سيدي إبراهيم", "دائرة جبل أمساعد",
+          "دائرة الخبانة"]
+
+# صيغة قديمة -> (الاسم المعتمد, الفئة)
+RECIPIENT_ALIASES = {
+    "ولاية المسيلة": ("ولاية المسيلة", "ولايات"),
+    "والي المسيلة": ("ولاية المسيلة", "ولايات"),
+    "المسيلة": ("ولاية المسيلة", "ولايات"),
+    "والي ولاية المسيلة": ("ولاية المسيلة", "ولايات"),
+    "بوسعادة": ("دائرة بوسعادة", "دوائر"),
+    "دائرة بوسعادة": ("دائرة بوسعادة", "دوائر"),
+    "رئيس دائرة بوسعادة": ("دائرة بوسعادة", "دوائر"),
+    "سيدي عامر": ("دائرة سيدي عامر", "دوائر"),
+    "دائرة سيدي عامر": ("دائرة سيدي عامر", "دوائر"),
+    "بن سرور": ("دائرة بن سرور", "دوائر"),
+    "دائرة بن سرور": ("دائرة بن سرور", "دوائر"),
+    "رئيس دائرة بن سرور": ("دائرة بن سرور", "دوائر"),
+    "امجدل": ("دائرة أمجدل", "دوائر"),
+    "دائرة أمجدل": ("دائرة أمجدل", "دوائر"),
+    "عين الملح": ("دائرة عين الملح", "دوائر"),
+    "دائرة عين الملح": ("دائرة عين الملح", "دوائر"),
+    "رئيس دائرة عين الملح": ("دائرة عين الملح", "دوائر"),
+    "اولاد سيدي ابراهيم": ("دائرة أولاد سيدي إبراهيم", "دوائر"),
+    "أولاد سيدي ابراهيم": ("دائرة أولاد سيدي إبراهيم", "دوائر"),
+    "دائرة اولاد سيدي ابراهيم": ("دائرة أولاد سيدي إبراهيم", "دوائر"),
+    "جبل امساعد": ("دائرة جبل أمساعد", "دوائر"),
+    "دائرة جبل أمساعد": ("دائرة جبل أمساعد", "دوائر"),
+    "دائرة جبل امساعد": ("دائرة جبل أمساعد", "دوائر"),
+    "دائرة الخبانة": ("دائرة الخبانة", "دوائر"),
+    "والي المسيلة - مديرية الادارة المحلية": ("مديرية الإدارة المحلية", "مديريات"),
+    "ولاية المسيلة - مديرية الادارة المحلية": ("مديرية الإدارة المحلية", "مديريات"),
+    "مديرية الادارة المحلية": ("مديرية الإدارة المحلية", "مديريات"),
+    "مديرية الادارة المحلية لولاية المسيلة": ("مديرية الإدارة المحلية", "مديريات"),
+    "MICLAT": ("MICLAT", "وزارة"),
+    "06دوائر": ("06دوائر", "دوائر"),
+    "الامين العام": ("الأمين العام", "أخرى"),
+    "بلدية الهامل": ("بلدية الهامل", "بلديات"),
+    "بلدية ولتام": ("بلدية أولتام", "بلديات"),
+    "تبليغ مقررة": ("تبليغ مقررة", "أخرى"),
+    "رؤساء البلديات": ("رؤساء البلديات", "بلديات"),
+    "مدراء التنفيذيين": ("المديرون التنفيذيون", "أخرى"),
+    "مدراء المنتدبين للولاية": ("المدراء المنتدبون للولاية", "أخرى"),
+    "مدير مؤسسةسونلغاز": ("مؤسسة سونلغاز", "مؤسسات"),
+}
+
+# صيغ تعني كل الدوائر -> تُوسَّع إلى DAIRAS كلها
+RECIPIENT_EXPANSIONS = {"كل الدوائر", "رؤساء الدوائر", "رؤساء دوائر", "رؤساءالدوائر"}
+
+# أسماء مكتوبة كقائمة دوائر -> تُقسَّم إلى الدوائر المذكورة
+RECIPIENT_SPLITS = {
+    "بن سرور -جبل امساعد -اولاد سيدي ابراهيم":
+        ["دائرة بن سرور", "دائرة جبل أمساعد", "دائرة أولاد سيدي إبراهيم"],
+    "بوسعادة  عين ملح امجدل":
+        ["دائرة بوسعادة", "دائرة عين الملح", "دائرة أمجدل"],
+    "بوسعادة امجدل": ["دائرة بوسعادة", "دائرة أمجدل"],
+    "بوسعادة عين ملح بن سرور الخبانة":
+        ["دائرة بوسعادة", "دائرة عين الملح", "دائرة بن سرور", "دائرة الخبانة"],
+    "رؤساء دوائر بوسعادة - سيدي عامر - امجدل":
+        ["دائرة بوسعادة", "دائرة سيدي عامر", "دائرة أمجدل"],
+    "سيدي عامر عين الملح": ["دائرة سيدي عامر", "دائرة عين الملح"],
+}
+
+
+def map_recipient(raw_name):
+    """يقابل اسم المرسل إليه القديم بجدول المقابلة المعتمد.
+
+    يرجع (قائمة [(الاسم المعتمد, الفئة)], إجراء, أعلام).
+    الرئيسي هو أول عنصر في القائمة."""
+    name = _clean_name(raw_name)
+    if not name:
+        return [(UNKNOWN_RECIPIENT, "أخرى")], "empty", ["empty_recipient"]
+    if name == UNKNOWN_RECIPIENT:
+        return [(UNKNOWN_RECIPIENT, "أخرى")], "keep", []
+    if name in RECIPIENT_EXPANSIONS:
+        return [(d, "دوائر") for d in DAIRAS], "expand", ["recipient_expanded"]
+    split = {_clean_name(k): v for k, v in RECIPIENT_SPLITS.items()}.get(name)
+    if split:
+        return [(d, "دوائر") for d in split], "split", ["recipient_split"]
+    if name in RECIPIENT_ALIASES:
+        canonical, category = RECIPIENT_ALIASES[name]
+        flags = []
+        if canonical != name:
+            flags.append("recipient_merged")
+        if name == "06دوائر":
+            flags.append("recipient_not_expanded")
+        return [(canonical, category)], "merge" if flags and \
+            "recipient_merged" in flags else "keep", flags
+    return [(name, "أخرى")], "unmapped", ["recipient_unmapped"]
 
 
 def _sha256(path):
@@ -160,15 +260,6 @@ def _parse_issue_date(row):
         return today.isoformat(), "day", today.year, True
 
 
-def _parse_number(raw):
-    """العدد الصحيح في بداية الرقم القديم أو None."""
-    text = str(raw or "").strip().translate(_AR_DIGITS)
-    m = re.match(r"(\d+)", text)
-    if not m:
-        return None
-    seq = int(m.group(1))
-    return seq if seq >= 1 else None
-
 
 def _parse_orphan(path, old_root):
     """استخراج الرقم/الموضوع/المرسل إليه/التاريخ من اسم مجلد قديم إن أمكن:
@@ -210,7 +301,7 @@ def _find_sender(name):
     """مرسل إليه موجود بمطابقة المسافات وحالة الأحرف فقط (لا ة/ه ولا ي/ى)."""
     key = _recipient_key(name)
     with db() as c:
-        for row in c.execute("SELECT id, name FROM senders"):
+        for row in c.execute("SELECT id, name, category FROM senders"):
             if _recipient_key(row["name"]) == key:
                 return row
     return None
@@ -235,7 +326,6 @@ def plan_migration(old_db, old_root, new_root, include_orphans=False):
         live_ids = {r["id"] for r in c.execute("SELECT id FROM mail")}
     for (y, s) in taken:
         counters[y] = max(counters.get(y, 0), s)
-
     def alloc(year):
         counters[year] = counters.get(year, 0) + 1
         while (year, counters[year]) in taken:
@@ -249,11 +339,17 @@ def plan_migration(old_db, old_root, new_root, include_orphans=False):
     def plan_one(old_id, raw, orphan_path=None):
         flags = []
         subject = _clean_name(raw.get("subject"))
-        recipient = _clean_name(raw.get("recipient"))
+        old_recipient = _clean_name(raw.get("recipient"))
+        mapped, mapping_action, map_flags = map_recipient(old_recipient)
+        flags += [f for f in map_flags if f not in flags]
+        recipient = mapped[0][0]
         if not subject:
             subject, _ = EMPTY_SUBJECT, flags.append("empty_subject")
-        if not recipient:
-            recipient, _ = UNKNOWN_RECIPIENT, flags.append("empty_recipient")
+        for name, category in mapped:
+            existing = _find_sender(name)
+            if existing and existing["category"] not in ("", "أخرى", category):
+                if "category_conflict" not in flags:
+                    flags.append("category_conflict")
         issue_date, precision, year, invalid = _parse_issue_date(raw)
         if invalid:
             flags.append("invalid_date")
@@ -273,12 +369,16 @@ def plan_migration(old_db, old_root, new_root, include_orphans=False):
         item = {
             "old_id": str(old_id), "raw_number": str(raw.get("number") or ""),
             "subject": subject, "recipient": recipient,
+            "old_recipient": old_recipient, "recipients": mapped,
+            "mapping_action": mapping_action,
             "old_year": raw.get("year"), "old_month": raw.get("month"),
             "scan_date": str(raw.get("scan_date") or ""),
             "old_notes": str(raw.get("notes") or ""),
             "issue_date": issue_date, "date_precision": precision, "year": year,
             "source_file": found or "", "file_hash": file_hash,
-            "flags": flags, "seq": None, "legacy_number": "",
+            "flags": flags, "seq": None,
+            "ref_no": (f"{str(raw.get('number') or '').strip()}/{year}"
+                       if str(raw.get("number") or "").strip() else ""),
             "action": "import", "new_mail_id": None,
         }
 
@@ -295,19 +395,19 @@ def plan_migration(old_db, old_root, new_root, include_orphans=False):
         if file_hash:
             seen_hashes[file_hash] = str(old_id)
 
-        parsed = _parse_number(raw.get("number"))
-        if parsed is None:
-            flags.append("non_numeric_number")
-            item["legacy_number"] = item["raw_number"].strip()
-            item["seq"] = alloc(year)
-        elif (year, parsed) in taken:
-            flags.append("duplicate_number")
-            item["legacy_number"] = item["raw_number"].strip()
-            item["seq"] = alloc(year)
+        # الرقم التسلسلي = id القديم المتواصل؛ اليتيم بلا id يأخذ التالي الحر
+        try:
+            old_seq = int(old_id)
+        except (TypeError, ValueError):
+            old_seq = None
+        if old_seq is not None and old_seq >= 1:
+            item["seq"] = old_seq
+            if (year, old_seq) in taken:
+                flags.append("seq_conflict")
+            taken.add((year, old_seq))
+            counters[year] = max(counters.get(year, 0), old_seq)
         else:
-            item["seq"] = parsed
-            taken.add((year, parsed))
-            counters[year] = max(counters.get(year, 0), parsed)
+            item["seq"] = alloc(year)
 
         if found and os.path.splitext(found)[1].lower() in IMAGE_EXTS:
             flags.append("image_to_pdf")
@@ -331,15 +431,30 @@ def plan_migration(old_db, old_root, new_root, include_orphans=False):
             rel = os.path.relpath(path, old_root) if old_root else path
             orphans.append(plan_one(f"orphan:{rel}", raw, orphan_path=path))
 
+    # أرقام مراسلة مكررة في القديم: معلومة فقط، تُحفظ كما هي دون خطأ
+    from collections import Counter as _Counter
+    _refs = _Counter(i["ref_no"] for i in items + orphans
+                     if i["action"] == "import" and i["ref_no"])
+    for item in items + orphans:
+        if item["action"] == "import" and item["ref_no"] \
+                and _refs[item["ref_no"]] > 1:
+            if item["flags"] == ["ready"]:
+                item["flags"] = []
+            item["flags"].append("repeated_ref_number")
     counts = {}
     for item in items + orphans:
         for flag in item["flags"]:
             counts[flag] = counts.get(flag, 0) + 1
-    recipients_new = set()
+    recipients_new, canonical = set(), set()
     for item in items + orphans:
-        if item["action"] == "import" and \
-                _find_sender(item["recipient"]) is None:
-            recipients_new.add(_recipient_key(item["recipient"]))
+        if item["action"] != "import":
+            continue
+        for name, _category in item["recipients"]:
+            if name != UNKNOWN_RECIPIENT and \
+                    item["mapping_action"] != "unmapped":
+                canonical.add(_recipient_key(name))
+            if _find_sender(name) is None:
+                recipients_new.add(_recipient_key(name))
     return {
         "old_db": old_db, "old_root": old_root, "new_root": new_root,
         "include_orphans": include_orphans,
@@ -352,18 +467,29 @@ def plan_migration(old_db, old_root, new_root, include_orphans=False):
             "orphans": len(orphans),
             "orphans_to_import": sum(1 for i in orphans if i["action"] == "import"),
             "new_recipients": len(recipients_new),
+            "canonical_recipients": len(canonical),
+            "next_seq": {y: counters.get(y, 0) + 1
+                         for y in sorted({i["year"] for i in items})},
         },
     }
 
 
-def _recipient_id(name, cache):
+def _recipient_id(name, category, cache):
     key = _recipient_key(name)
     if key in cache:
         return cache[key]
     existing = _find_sender(name)
-    rid = existing["id"] if existing else repo.add_sender(
-        {"name": name, "category": "أخرى", "address": "", "phone": "",
-         "notes": ""})
+    if existing:
+        rid = existing["id"]
+        # تحديث الفئة فقط إن كانت «أخرى»/فارغة؛ لا نستبدل فئة اختارها المستخدم
+        if existing["category"] in ("", "أخرى") and category != "أخرى":
+            with db() as c:
+                c.execute("UPDATE senders SET category=? WHERE id=?",
+                          (category, rid))
+    else:
+        rid = repo.add_sender(
+            {"name": name, "category": category, "address": "", "phone": "",
+             "notes": ""})
     cache[key] = rid
     return rid
 
@@ -407,9 +533,11 @@ def _copy_source(item, folder_name):
         return rel, 1, ["conversion_failed"]
 
 
-REPORT_HEADERS = ["old_id", "old_number", "subject", "recipient", "old_year",
+REPORT_HEADERS = ["old_id", "old_number", "subject", "old_recipient",
+                  "mapped_recipients", "recipient_categories",
+                  "mapping_action", "old_year",
                   "old_month", "status", "flags", "new_mail_id", "new_number",
-                  "legacy_number", "source_file", "new_rel_path", "note"]
+                  "seq", "ref_no", "source_file", "new_rel_path", "note"]
 
 
 def _write_report(rows, new_root):
@@ -458,7 +586,9 @@ def execute_migration(plan, progress=None):
                              datetime.now().isoformat(timespec="seconds")))
                 rel = ""
             else:
-                rid = _recipient_id(item["recipient"], cache)
+                rids = [_recipient_id(name, category, cache)
+                        for name, category in item["recipients"]]
+                rid = rids[0]
                 with db() as c:
                     folder_name = c.execute(
                         "SELECT folder_name FROM senders WHERE id=?",
@@ -466,8 +596,6 @@ def execute_migration(plan, progress=None):
                 rel, pages, extra = _copy_source(item, folder_name)
                 flags += [f for f in extra if f not in flags]
                 notes = item["old_notes"].strip()
-                if item["legacy_number"]:
-                    note_parts.append(f"رقم قديم: {item['legacy_number']}")
                 if item["date_precision"] == "month":
                     month = int(item["issue_date"][5:7])
                     note_parts.append(
@@ -487,12 +615,13 @@ def execute_migration(plan, progress=None):
                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (item["year"], item["seq"], item["issue_date"],
                          scan_date, rid, None, item["subject"], "عادي",
-                         item["legacy_number"] or "", "", pages,
+                         item["ref_no"], item["issue_date"], pages,
                          rel, full_notes))
-                    c.execute(
-                        "INSERT OR IGNORE INTO mail_recipients"
-                        "(mail_id,sender_id,position) VALUES(?,?,0)",
-                        (cur.lastrowid, rid))
+                    for position, each_rid in enumerate(rids):
+                        c.execute(
+                            "INSERT OR IGNORE INTO mail_recipients"
+                            "(mail_id,sender_id,position) VALUES(?,?,?)",
+                            (cur.lastrowid, each_rid, position))
                     new_id = cur.lastrowid
                     c.execute(
                         "INSERT INTO counters(year,last_seq) VALUES(?,?) "
@@ -517,14 +646,21 @@ def execute_migration(plan, progress=None):
             note_parts.append(str(e))
         report.append({
             "old_id": item["old_id"], "old_number": item["raw_number"],
-            "subject": item["subject"], "recipient": item["recipient"],
+            "subject": item["subject"],
+            "old_recipient": item.get("old_recipient", ""),
+            "mapped_recipients": " + ".join(
+                name for name, _c in item["recipients"]),
+            "recipient_categories": " + ".join(
+                category for _n, category in item["recipients"]),
+            "mapping_action": item["mapping_action"],
             "old_year": item["old_year"] if item["old_year"] is not None else "",
             "old_month": item["old_month"] if item["old_month"] is not None else "",
             "status": status,
             "flags": ";".join(flags),
             "new_mail_id": new_id or "",
             "new_number": f"{item['seq']}/{item['year']}" if item["seq"] else "",
-            "legacy_number": item["legacy_number"],
+            "seq": item["seq"] if item["seq"] else "",
+            "ref_no": item["ref_no"],
             "source_file": item["source_file"],
             "new_rel_path": rel,
             "note": " | ".join(note_parts),
@@ -551,10 +687,16 @@ def run_migration(old_db, old_root, new_root, include_orphans=False,
 
 
 def format_plan(plan):
-    lines = [f"سجلات القاعدة القديمة: {plan['totals']['old_rows']}",
+    lines = ["الترقيم: الرقم التسلسلي = id القديم، "
+             "ورقم المراسلة = الرقم القديم/السنة (يُحفظ كما هو ولو تكرر).",
+             f"سجلات القاعدة القديمة: {plan['totals']['old_rows']}",
              f"ستُستورد: {plan['totals']['to_import']}   "
              f"ستُتخطى: {plan['totals']['to_skip']}",
-             f"مرسل إليهم جدد: {plan['totals']['new_recipients']}"]
+             f"مرسل إليهم جدد سيُنشأون: {plan['totals']['new_recipients']} "
+             f"(منهم {plan['totals'].get('canonical_recipients', 0)} "
+             f"معتمدًا في جدول المقابلة)"]
+    for y, nxt in plan["totals"].get("next_seq", {}).items():
+        lines.append(f"الرقم التسلسلي التالي لسنة {y} بعد الترحيل: {nxt}")
     if plan["include_orphans"]:
         lines.append(f"ملفات يتيمة ستُستورد: {plan['totals']['orphans_to_import']}")
     for flag, n in sorted(plan["counts"].items()):
