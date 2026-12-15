@@ -691,8 +691,8 @@ def run_migration(old_db, old_root, new_root, include_orphans=False,
 def format_plan(plan):
     lines = ["الترقيم: الرقم التسلسلي = id القديم، "
              "ورقم المراسلة = الرقم القديم/السنة (يُحفظ كما هو ولو تكرر).",
-             "الأرشيف القديم لن يُعالج OCR تلقائيًا (حتى لا يتجمد البرنامج)؛ "
-             "OCR الخلفي للمراسلات الجديدة فقط.",
+             "الأرشيف القديم لن يُعالج OCR؛ OCR عند إضافة مراسلة جديدة "
+             "فقط، ولا OCR خلفي.",
              f"سجلات القاعدة القديمة: {plan['totals']['old_rows']}",
              f"ستُستورد: {plan['totals']['to_import']}   "
              f"ستُتخطى: {plan['totals']['to_skip']}",

@@ -83,7 +83,7 @@ def _run_tesseract(exe, path, psm):
     if os.path.isdir(tessdata):
         cmd += ["--tessdata-dir", tessdata]
     # أولوية منخفضة على Windows حتى لا يخنق Tesseract واجهة البرنامج
-    # (خصوصًا مع OCR التلقائي وطابور OCR الخلفي معًا عند الحفظ).
+    # أثناء OCR نافذة إضافة مراسلة جديدة.
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
         subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
     out = subprocess.run(cmd, capture_output=True, timeout=120,

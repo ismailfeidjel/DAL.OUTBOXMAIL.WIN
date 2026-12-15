@@ -21,7 +21,7 @@ def db():
         c = sqlite3.connect(paths.DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
-    # طابور OCR الخلفي يكتب في القاعدة نفسها؛ انتظار قصير بدل خطأ
+    # انتظار قصير عند انشغال القاعدة بدل خطأ
     # «database is locked» أو تجميد ظاهر عند الحفظ.
     c.execute("PRAGMA busy_timeout=10000")
     try:

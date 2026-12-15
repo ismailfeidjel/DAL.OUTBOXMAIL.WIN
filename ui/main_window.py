@@ -8,10 +8,9 @@ import json
 import os
 import shutil
 import tempfile
-import time
 from datetime import date, datetime, timedelta
 
-from PyQt5.QtCore import QEvent, QSize, QThread, QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QSize, QTimer, Qt
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap
 )
@@ -37,10 +36,9 @@ from paths import archive_disk_info, format_bytes, full_path, open_path, unique_
 from pdf_tools import IMPORT_EXTENSIONS, import_file_info, make_import_writer
 from repository import (
     create_mail, current_year_counts, get_mail,
-    pending_ocr, purge_expired_trash, query_mails, restore_mail,
-    set_ocr_result, trash_mail, update_mail
+    purge_expired_trash, query_mails, restore_mail,
+    trash_mail, update_mail
 )
-from ocr import ocr_available, ocr_file
 from security import check_password, set_password
 from ui.dialogs import DailyWelcomeDialog, MailDialog
 from ui.icons import make_app_icon, make_nav_icon
@@ -52,35 +50,6 @@ from ui.widgets import (
     ExcelFilterHeader, HeaderFilterPopup, SearchHighlightDelegate, sel_id,
     show_toast
 )
-
-
-class _OcrQueueWorker(QThread):
-    """يعالج المراسلات الجديدة المعلّمة pending في الخلفية ويخزن النص للبحث.
-
-    الأرشيف المرحّل لا يدخل هنا (انظر pending_ocr)."""
-    finished_count = pyqtSignal(int)
-
-    def run(self):
-        done = 0
-        for row in pending_ocr():
-            if getattr(self, "_stop", False):
-                break
-            if done:
-                # مهلة قصيرة بين مراسلة وأخرى حتى لا يخنق الطابور
-                # المعالج أثناء إدخال مراسلة جديدة أو حفظها.
-                time.sleep(2)
-                if getattr(self, "_stop", False):
-                    break
-            path = full_path(row["rel_path"])
-            if not os.path.exists(path):
-                set_ocr_result(row["id"], "", "missing")
-                continue
-            try:
-                set_ocr_result(row["id"], ocr_file(path), "done")
-                done += 1
-            except Exception:
-                set_ocr_result(row["id"], "", "failed")
-        self.finished_count.emit(done)
 
 
 class MainWindow(QMainWindow):
@@ -1610,33 +1579,13 @@ class MainWindow(QMainWindow):
 
     def _scan_saved(self, mail_id):
         self._scan_saved_count = getattr(self, "_scan_saved_count", 0) + 1
-        # التحديث الكامل (جدول/معاينة/قرص/طابور OCR) مؤجل لما بعد
+        # التحديث الكامل (جدول/معاينة/قرص) مؤجل لما بعد
         # عودة مكدس الحفظ داخل نافذة المسح المشروطة، حتى لا يبدو
         # الضغط على حفظ مجمّدًا وهو يعيد بناء الواجهة كلها.
         keep = mail_id or self.current_id
         QTimer.singleShot(0, lambda: self._refresh_all(keep))
 
-    def closeEvent(self, event):
-        worker = getattr(self, "_ocr_worker", None)
-        if worker is not None and worker.isRunning():
-            worker._stop = True
-            worker.wait(5000)
-        super().closeEvent(event)
-
-    def _start_ocr_queue(self):
-        # لا OCR خلفي أثناء اختبار الدخان/المحاكاة حتى لا يبقى خيط يعمل عند الخروج.
-        if paths.READ_ONLY or os.environ.get("OUT_DAL_SIMULATE") == "1":
-            return
-        worker = getattr(self, "_ocr_worker", None)
-        if worker is not None and worker.isRunning():
-            return
-        if not ocr_available():
-            return
-        self._ocr_worker = _OcrQueueWorker(self)
-        self._ocr_worker.start(QThread.LowPriority)
-
     def _refresh_all(self, keep=None):
-        self._start_ocr_queue()
         self._keep_id = keep
         self._reload_filters()
         self._rebuild_tabs()

@@ -242,7 +242,8 @@ def ocr_auto():
     def stub(path, quick=False):
         calls.append(path)
         return ("الموضوع: متابعة دورية للمشاريع\n"
-                "بوسعادة في: 15/12/2026")
+                "بوسعادة في: 15/12/2026\n"
+                "نص كامل فيه كلمةفريدة123 للبحث")
     def wait_ocr(d):
         for _ in range(100):
             app.processEvents()
@@ -260,6 +261,26 @@ def ocr_auto():
             d.ed_subject.text()
         assert d.dt_recv.date().toString("yyyy-MM-dd") == "2026-12-15"
         assert d.b_ocr.isEnabled() and d.b_ocr.text() == "OCR"
+        # النص الكامل يمرّ في values ويُحفظ مع المراسلة الجديدة للبحث،
+        # فلا حاجة لأي OCR خلفي بعد الحفظ
+        assert "كلمةفريدة123" in d.values()["ocr_text"]
+        d.set_selected_sender_ids([repository.senders_by_usage()[0]["id"]])
+        new_id = repository.create_mail(d.values(), 1)
+        saved = repository.get_mail(new_id)
+        assert saved["ocr_status"] == "done", saved["ocr_status"]
+        assert "كلمةفريدة123" in saved["ocr_text"]
+        assert [r["id"] for r in repository.query_mails(
+            text="كلمةفريدة123")] == [new_id]
+        # السري: لا يُحفظ نص OCR ولا يُبحث فيه
+        sid = repository.senders_by_usage()[0]["id"]
+        secret_id = repository.create_mail(dict(
+            received_date="2026-12-15", sender_id=sid, sender_ids=[sid],
+            dept_id=None, subject="سرية بنص OCR", importance="سري",
+            ref_no="", ref_date="", notes="",
+            ocr_text="سركلمةفريدة456"), 1)
+        secret = repository.get_mail(secret_id)
+        assert secret["ocr_text"] == "" and secret["ocr_status"] == "skipped"
+        assert repository.query_mails(text="سركلمةفريدة456") == []
         d.reject()
         # تحرير المستخدم أثناء الانتظار لا يُكتب فوقه
         def slow(path, quick=False):
@@ -276,13 +297,19 @@ def ocr_auto():
         assert d2.ed_subject.text() == "موضوعي", d2.ed_subject.text()
         assert d2.dt_recv.date().toString("yyyy-MM-dd") == "2026-01-02"
         d2.reject()
-        # التعديل: لا تشغيل تلقائي
+        # التعديل: لا OCR أصلًا — لا تلقائي ولا زر، ولو وُجد مصدر
         calls.clear()
         dlg_module.ocr_file = stub
         mail = repository.get_mail(mid)
-        d3 = MailDialog(w, mail, ocr_source="page1.png")
+        d3 = MailDialog(w, mail, ocr_source="page1.png",
+                        on_rescan=lambda: True)
         d3.show(); wait_ocr(d3)
         assert calls == [], calls
+        assert d3.b_ocr is None
+        d3._run_ocr()                      # حتى الاستدعاء المباشر لا يعمل
+        wait_ocr(d3)
+        assert calls == [], calls
+        assert d3.values()["ocr_text"] == ""
         assert d3.ed_subject.text() == mail["subject"]
         d3.reject()
         # فشل التلقائي صامت: لا نافذة تحذير
@@ -302,7 +329,7 @@ def ocr_auto():
             QMessageBox.warning = orig_warn
     finally:
         dlg_module.ocr_file = orig
-    return "auto OCR fills subject+issue date, respects edits, edit-mode manual"
+    return "OCR new only: fills, stored+searchable, secret excluded, edit none"
 step("ocr auto", ocr_auto)
 def save_not_blocked_by_ocr():
     # انحدار: الضغط على حفظ أثناء OCR تلقائي عالق لا يجمّد الحفظ،
@@ -376,16 +403,18 @@ def save_not_blocked_by_ocr():
     assert repository.create_mail(v, 1, writer=writer)
     return "save <2.5s with stuck OCR, preprocess capped, quick=1 pass"
 step("save not blocked by OCR", save_not_blocked_by_ocr)
-def ocr_queue_only_new():
-    # انحدار: بعد ترحيل 236 سجلًا قديمًا (ocr_status='') كان طابور OCR
-    # الخلفي يعالج 20 ملفًا قديمًا عند كل تشغيل/تحديث فيجمّد الحفظ.
-    # الآن: '' و'skipped' و'done' لا تدخل الطابور، و'pending' فقط.
+def ocr_new_only_no_background():
+    # OCR عند إضافة مراسلة جديدة فقط: لا طابور خلفي إطلاقًا، فالأرشيف
+    # المرحّل (236 سجلًا) لا يجمّد الحفظ، والجديدة بلا نص OCR skipped
+    # لا pending، والتحديث/الحفظ لا يبدآن أي عامل OCR.
     import time
     from database import db as _db
+    assert not hasattr(repository, "pending_ocr")
+    assert not hasattr(repository, "set_ocr_result")
+    assert not hasattr(mw_module, "_OcrQueueWorker")
+    assert not hasattr(w, "_start_ocr_queue")
     sid = repository.senders_by_usage()[0]["id"]
     with _db() as c:
-        c.execute("UPDATE mail SET ocr_status='done' "
-                  "WHERE ocr_status='pending'")
         for seq in range(1, 237):
             status = "" if seq <= 234 else ("skipped" if seq == 235
                                             else "done")
@@ -395,7 +424,6 @@ def ocr_queue_only_new():
                 "ocr_status) VALUES(2025,?,'2025-01-01','2025-01-01',?,"
                 "?,'عادي','','2025-01-01',1,?,'',?)",
                 (seq, sid, f"أرشيف قديم {seq}", f"old/{seq}.pdf", status))
-    assert repository.pending_ocr() == [], repository.pending_ocr()
     v = dict(received_date="2026-12-15", sender_id=sid, sender_ids=[sid],
              dept_id=None, subject="جديدة بعد الأرشيف", importance="عادي",
              ref_no="", ref_date="", notes="")
@@ -403,14 +431,17 @@ def ocr_queue_only_new():
     mid = repository.create_mail(v, 1)
     elapsed = time.time() - t0
     assert elapsed < 2.5, f"save with 236 old records took {elapsed:.1f}s"
-    assert repository.get_mail(mid)["ocr_status"] == "pending"
-    queued = [r["id"] for r in repository.pending_ocr()]
-    assert queued == [mid], queued
+    row = repository.get_mail(mid)
+    assert row["ocr_status"] == "skipped", row["ocr_status"]
+    assert row["ocr_text"] == ""
+    # التحديث بعد الحفظ لا يبدأ OCR خلفيًا
+    w._refresh_all(mid); app.processEvents()
+    assert not hasattr(w, "_ocr_worker")
     t0 = time.time()
     rows = repository.query_mails(year=2025)
     assert len(rows) == 236 and time.time() - t0 < 2.5
-    return "236 old records queue 0 OCR, new record pending, save fast"
-step("ocr queue only new records", ocr_queue_only_new)
+    return "no background OCR queue, new w/o text skipped, save fast"
+step("ocr new only, no background queue", ocr_new_only_no_background)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)

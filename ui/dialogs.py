@@ -139,8 +139,8 @@ class _OcrWorker(QThread):
 
     def run(self):
         try:
-            # quick: صفحة أولى ومرور واحد — اقتراح حقول فقط،
-            # حتى لا ينافس الحفظ وطابور OCR الخلفي على المعالج.
+            # quick: صفحة أولى ومرور واحد عند إضافة مراسلة جديدة فقط،
+            # حتى لا ينافس الحفظ على المعالج. لا OCR خلفي بعد الحفظ.
             self.done.emit(ocr_file(self.path, quick=True))
         except Exception as e:
             self.failed.emit(str(e))
@@ -378,6 +378,8 @@ class MailDialog(QDialog):
         self._ocr_worker = None
         self._ocr_auto_run = False      # التشغيل الحالي تلقائي أم يدوي
         self._ocr_auto_started = False  # التلقائي مرة واحدة عند الفتح
+        self._ocr_text = ""             # نص OCR الكامل للحفظ والبحث (جديدة فقط)
+        self.b_ocr = None               # زر OCR للمراسلة الجديدة فقط
         self._subject_dirty = False     # حرّره المستخدم قبل انتهاء OCR
         self._date_dirty = False
         self._recipients_dirty = False
@@ -525,7 +527,8 @@ class MailDialog(QDialog):
         subject_l = QHBoxLayout(subject_w)
         subject_l.setContentsMargins(0, 0, 0, 0)
         subject_l.addWidget(self.ed_subject, 1)
-        if ocr_source:
+        if ocr_source and not row:
+            # OCR عند إضافة مراسلة جديدة فقط؛ التعديل وإعادة المسح بلا OCR.
             self.b_ocr = QPushButton("OCR")
             self.b_ocr.setToolTip("استخراج الموضوع والرقم والتاريخ من الصفحة الأولى")
             self.b_ocr.clicked.connect(self._run_ocr)
@@ -604,8 +607,7 @@ class MailDialog(QDialog):
         super().showEvent(event)
         self._fit_preview()
         # OCR تلقائي مرة واحدة عند فتح نافذة مراسلة جديدة من مسح/استيراد،
-        # فيملأ الموضوع وتاريخ الإصدار دون ضغط الزر. التعديل يدوي فقط
-        # حتى لا تُكتب فوق بيانات موجودة.
+        # فيملأ الموضوع وتاريخ الإصدار دون ضغط الزر. لا OCR في التعديل.
         if (self.ocr_source and not self.row
                 and not self._ocr_auto_started):
             self._ocr_auto_started = True
@@ -705,6 +707,8 @@ class MailDialog(QDialog):
             self.lbl_num.setText(f"{next_seq(y)} / {y}  (يُمنح تلقائيًا)")
 
     def _run_ocr(self, auto=False):
+        if self.row or not self.ocr_source or self.b_ocr is None:
+            return
         if self._ocr_worker is not None and self._ocr_worker.isRunning():
             return
         self._ocr_auto_run = auto
@@ -736,6 +740,9 @@ class MailDialog(QDialog):
 
     def _ocr_done(self, text):
         auto = self._ocr_auto_run
+        # يُحفظ النص الكامل مع المراسلة الجديدة للبحث داخله، فلا حاجة
+        # لأي OCR خلفي بعد الحفظ. السري يُستبعد عند الحفظ (repository).
+        self._ocr_text = text or ""
         self.b_ocr.setEnabled(True)
         self.b_ocr.setText("OCR")
         fields = extract_fields(text)
@@ -878,7 +885,8 @@ class MailDialog(QDialog):
             importance=self.cmb_imp.currentText(),
             ref_no=self._ref_no_value(),
             ref_date=self.dt_recv.date().toString("yyyy-MM-dd"),
-            notes=self.ed_notes.toPlainText().strip(), pages=self.sp_pages.value())
+            notes=self.ed_notes.toPlainText().strip(), pages=self.sp_pages.value(),
+            ocr_text=self._ocr_text if not self.row else "")
 
 
 class PageViewerDialog(QDialog):

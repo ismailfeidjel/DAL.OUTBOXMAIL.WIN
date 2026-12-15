@@ -226,8 +226,12 @@ def create_mail(v, pages, writer=None):
     folder_name = sender["folder_name"] or safe_name(sender["name"])
     rel = unique_rel(rel_path_for(folder_name, year, seq, v["subject"]))
     fp = full_path(rel)
-    # كتابة PDF قبل فتح معاملة القاعدة: إبقاء الاتصال مفتوحًا أثناء
-    # كتابة ملف كبير كان يحجز القاعدة عن طابور OCR الخلفي ويجمّد الحفظ.
+    # كتابة PDF قبل فتح معاملة القاعدة حتى لا يُحجز الاتصال أثناء
+    # كتابة ملف كبير فيبدو الحفظ مجمّدًا.
+    # OCR عند إضافة مراسلة جديدة فقط: نص نافذة الإضافة يُحفظ للبحث،
+    # وبلا نص (أو للسري) الحالة skipped؛ لا OCR خلفي أبدًا.
+    ocr_text = (v.get("ocr_text") or "") if v["importance"] != "سري" else ""
+    ocr_status = "done" if ocr_text.strip() else "skipped"
     try:
         if writer:
             writer(fp, seq, year)
@@ -237,12 +241,13 @@ def create_mail(v, pages, writer=None):
             cur = c.execute(
                 """INSERT INTO mail(year,seq,received_date,scan_date,sender_id,dept_id,
                    subject,importance,ref_no,ref_date,pages,rel_path,notes,
-                   ocr_status)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",
+                   ocr_text,ocr_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (year, seq, v["received_date"],
                  datetime.now().strftime("%Y-%m-%d %H:%M"),
                  sender_ids[0], v["dept_id"], v["subject"], v["importance"],
-                 v["ref_no"], v["received_date"], pages, rel, v["notes"]))
+                 v["ref_no"], v["received_date"], pages, rel, v["notes"],
+                 ocr_text, ocr_status))
             mail_id = cur.lastrowid
             _sync_recipients(c, mail_id, sender_ids)
             c.execute("INSERT INTO counters(year,last_seq) VALUES(?,?) "
@@ -283,14 +288,21 @@ def update_mail(mail_id, v):
             rel = target
         else:
             rel = new_rel
+    # لا OCR في التعديل: يبقى نص الإضافة كما هو، إلا إن صارت سرية
+    # فيُمحى النص، و'pending' القديمة (طابور محذوف) تصبح skipped.
+    if v["importance"] == "سري" or not (old["ocr_text"] or "").strip():
+        ocr_text, ocr_status = "", "skipped"
+    else:
+        ocr_text, ocr_status = old["ocr_text"], "done"
     try:
         with db() as c:
             c.execute(
                 """UPDATE mail SET received_date=?,sender_id=?,dept_id=?,subject=?,
-                   importance=?,ref_no=?,ref_date=?,rel_path=?,notes=? WHERE id=?""",
+                   importance=?,ref_no=?,ref_date=?,rel_path=?,notes=?,
+                   ocr_text=?,ocr_status=? WHERE id=?""",
                 (v["received_date"], sender_ids[0], v["dept_id"], v["subject"],
                  v["importance"], v["ref_no"], v["received_date"], rel, v["notes"],
-                 mail_id))
+                 ocr_text, ocr_status, mail_id))
             _sync_recipients(c, mail_id, sender_ids)
     except Exception:
         if moved_from and moved_to and os.path.exists(moved_to):
@@ -552,20 +564,3 @@ def purge_expired_trash(days=TRASH_DAYS, now=None):
     return purged, errors
 
 
-def set_ocr_result(mail_id, text, status):
-    with db() as c:
-        c.execute("UPDATE mail SET ocr_text=?, ocr_status=? WHERE id=?",
-                  (text, status, mail_id))
-
-
-def pending_ocr(limit=20):
-    """مراسلات جديدة أُنشئت في هذا البرنامج وتنتظر OCR الخلفي، الأحدث أولًا.
-
-    فقط 'pending' الصريحة: الأرشيف المرحّل من البرنامج القديم ('skipped'
-    أو '' في قواعد رُحّلت قبل هذا الإصلاح) لا يدخل الطابور أبدًا، وإلا
-    عالج البرنامج مئات ملفات PDF القديمة عند كل تشغيل وجمّد الحفظ."""
-    with db() as c:
-        return c.execute(
-            f"""SELECT m.id, m.rel_path FROM mail m
-                WHERE {ACTIVE_MAIL_SQL} AND m.ocr_status='pending'
-                ORDER BY m.id DESC LIMIT ?""", (limit,)).fetchall()
