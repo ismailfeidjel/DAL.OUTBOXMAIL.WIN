@@ -60,11 +60,15 @@ step("password roundtrip", lambda: (__import__("security").set_password("x1"), _
 def removed_fields():
     d = MailDialog(w)
     for attr in ("cmb_doc_type", "cmb_dispatch", "cmb_dispatch_method",
-                 "dt_dispatch", "sp_attachments", "rb", "ed_rno"):
+                 "dt_dispatch", "sp_attachments", "rb", "ed_rno",
+                 "ed_ref_year", "ed_ref_month", "ed_ref_day", "w_ref"):
         assert not hasattr(d, attr), attr
     assert "الرد" not in w.COLS and "رقم المراسلة" in w.COLS
-    assert "تاريخ المراسلة" in w.COLS
-    return "removed fields absent"
+    # تاريخ واحد: تاريخ الإصدار فقط، بلا عمود تاريخ آخر
+    assert w.COLS == ["الرقم", "تاريخ الإصدار", "رقم المراسلة",
+                      "المرسل إليهم", "الموضوع", "المصلحة المعنية", "الملاحظة"]
+    assert d.values()["ref_date"] == d.values()["received_date"]
+    return "removed fields absent, one date"
 step("removed fields absent", removed_fields)
 def multi_recipients():
     from database import db as _db
@@ -80,6 +84,8 @@ def multi_recipients():
     mid = repository.create_mail(v, 1)
     mail = repository.get_mail(mid)
     assert repository.recipient_ids_of(mid) == sids
+    # ref_date الخامل يُزامَن مع تاريخ الإصدار رغم اختلاف المُدخل
+    assert mail["ref_date"] == mail["received_date"] == "2026-12-15"
     assert all(n in mail["senders"] for n in names), mail["senders"]
     assert any(r["id"] == mid for r in repository.query_mails(text=names[1]))
     assert any(r["id"] == mid for r in repository.query_mails(sender_ids={sids[2]}))
@@ -112,7 +118,9 @@ def csv_export():
     data = open(path, "rb").read()
     assert data.startswith(b"\xef\xbb\xbf") and "رقم المراسلة".encode() in data
     assert "مراسلة لعدة جهات اختبار".encode() in data
-    for gone in ("حالة الرد", "نوع المراسلة", "حالة الإرسال", "عدد المرفقات"):
+    assert "تاريخ الإصدار".encode() in data
+    for gone in ("حالة الرد", "نوع المراسلة", "حالة الإرسال", "عدد المرفقات",
+                 "تاريخ المراسلة"):
         assert gone.encode() not in data, gone
     return len(data)
 step("csv export with BOM", csv_export)
@@ -218,6 +226,84 @@ def recipients_popup():
     assert set(repository.recipient_ids_of(mid)) == set(dawair)
     return f"popup: all-dawair={len(dawair)} explicit rows"
 step("recipients popup", recipients_popup)
+def ocr_auto():
+    import time
+    import ui.dialogs as dlg_module
+    from ocr import extract_fields
+    # صيغ التاريخ في الترويسات الرسمية
+    for txt in ("بوسعادة في: 15/12/2026", "في 15 ديسمبر 2026",
+                "15-12-2026", "15.12.2026", "15 ديسمبر سنة 2026",
+                "١٥/١٢/٢٠٢٦", "Bou Saada, le 15 décembre 2026"):
+        assert extract_fields(txt).get("ref_date") == "2026-12-15", txt
+    assert extract_fields("الموضوع: متابعة المشاريع")["subject"] == \
+        "متابعة المشاريع"
+    orig = dlg_module.ocr_file
+    calls = []
+    def stub(path):
+        calls.append(path)
+        return ("الموضوع: متابعة دورية للمشاريع\n"
+                "بوسعادة في: 15/12/2026")
+    def wait_ocr(d):
+        for _ in range(100):
+            app.processEvents()
+            if d._ocr_worker is None or not d._ocr_worker.isRunning():
+                break
+            QTest.qWait(20)
+        app.processEvents()
+    try:
+        # تلقائي عند الفتح: يملأ الموضوع وتاريخ الإصدار دون ضغط الزر
+        dlg_module.ocr_file = stub
+        d = MailDialog(w, ocr_source="page1.png")
+        d.show(); wait_ocr(d)
+        assert calls == ["page1.png"], calls
+        assert d.ed_subject.text() == "متابعة دورية للمشاريع", \
+            d.ed_subject.text()
+        assert d.dt_recv.date().toString("yyyy-MM-dd") == "2026-12-15"
+        assert d.b_ocr.isEnabled() and d.b_ocr.text() == "OCR"
+        d.reject()
+        # تحرير المستخدم أثناء الانتظار لا يُكتب فوقه
+        def slow(path):
+            time.sleep(0.4)
+            return stub(path)
+        dlg_module.ocr_file = slow
+        d2 = MailDialog(w, ocr_source="page1.png")
+        d2.show(); app.processEvents()
+        d2.ed_subject.setText("موضوعي")
+        d2.ed_subject.textEdited.emit("موضوعي")
+        from PyQt5.QtCore import QDate
+        d2.dt_recv.setDate(QDate(2026, 1, 2))
+        wait_ocr(d2)
+        assert d2.ed_subject.text() == "موضوعي", d2.ed_subject.text()
+        assert d2.dt_recv.date().toString("yyyy-MM-dd") == "2026-01-02"
+        d2.reject()
+        # التعديل: لا تشغيل تلقائي
+        calls.clear()
+        dlg_module.ocr_file = stub
+        mail = repository.get_mail(mid)
+        d3 = MailDialog(w, mail, ocr_source="page1.png")
+        d3.show(); wait_ocr(d3)
+        assert calls == [], calls
+        assert d3.ed_subject.text() == mail["subject"]
+        d3.reject()
+        # فشل التلقائي صامت: لا نافذة تحذير
+        warned = []
+        orig_warn = QMessageBox.warning
+        QMessageBox.warning = staticmethod(
+            lambda *a, **k: warned.append(a))
+        try:
+            dlg_module.ocr_file = lambda path: (_ for _ in ()).throw(
+                RuntimeError("no tesseract"))
+            d4 = MailDialog(w, ocr_source="page1.png")
+            d4.show(); wait_ocr(d4)
+            assert warned == [], warned
+            assert d4.b_ocr.isEnabled()
+            d4.reject()
+        finally:
+            QMessageBox.warning = orig_warn
+    finally:
+        dlg_module.ocr_file = orig
+    return "auto OCR fills subject+issue date, respects edits, edit-mode manual"
+step("ocr auto", ocr_auto)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)

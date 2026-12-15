@@ -78,7 +78,7 @@ def seed_sample():
                  sender_ids=[sids[x] for x in sis], dept_id=dids[di],
                  subject=subj, importance=imp,
                  ref_no=f"{100 + i * 7}/{recv.year}",
-                 ref_date=(recv - timedelta(days=4)).isoformat(), notes="")
+                 ref_date=recv.isoformat(), notes="")
         mid = create_mail(v, pages)
         if missing:
             os.remove(full_path(get_mail(mid)["rel_path"]))

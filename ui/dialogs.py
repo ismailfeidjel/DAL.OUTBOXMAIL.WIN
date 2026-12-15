@@ -6,7 +6,7 @@ import difflib
 import os
 from datetime import date, datetime
 
-from PyQt5.QtCore import QDate, QLocale, QSize, Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QDate, QLocale, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon, QImage, QKeySequence, QPixmap, QTransform
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
@@ -371,6 +371,12 @@ class MailDialog(QDialog):
         self.on_rescan = on_rescan
         self.ocr_source = ocr_source
         self._ocr_worker = None
+        self._ocr_auto_run = False      # التشغيل الحالي تلقائي أم يدوي
+        self._ocr_auto_started = False  # التلقائي مرة واحدة عند الفتح
+        self._subject_dirty = False     # حرّره المستخدم قبل انتهاء OCR
+        self._date_dirty = False
+        self._recipients_dirty = False
+        self._setting_date = False      # تغيير برمجي للتاريخ لا تحرير
         self.rescanned = False
         self.setWindowTitle("تعديل مراسلة" if row else
                             ("بيانات المراسلة" if scan_pages
@@ -442,6 +448,7 @@ class MailDialog(QDialog):
         self.dt_recv.setDate(QDate.fromString(row["received_date"], "yyyy-MM-dd")
                              if row else QDate.currentDate())
         self.dt_recv.dateChanged.connect(self._upd_num)
+        self.dt_recv.dateChanged.connect(self._mark_date_dirty)
 
         # اختيار المرسل إليهم في نافذة منبثقة: فئة واحدة ثم جهاتها،
         # وبدون تأشير = كل جهات الفئة. هنا ملخص الاختيار فقط.
@@ -470,6 +477,8 @@ class MailDialog(QDialog):
             self.cmb_dept.setCurrentIndex(max(0, self.cmb_dept.findData(row["dept_id"])))
 
         self.ed_subject = QLineEdit(row["subject"] if row else "")
+        self.ed_subject.textEdited.connect(
+            lambda _t: setattr(self, "_subject_dirty", True))
         self.cmb_imp = QComboBox()
         self.cmb_imp.addItems(IMPORTANCE)
         if row:
@@ -496,29 +505,6 @@ class MailDialog(QDialog):
         refno_l.addWidget(self.ed_refno_number)
         refno_l.addStretch()
         self.w_refno = refno_w
-        # تاريخ المراسلة: سنة وشهر جاهزان، واليوم فارغ
-        ref_date_parts = (row["ref_date"] if row else "").split("-")
-        today = date.today()
-        self.ed_ref_year = QLineEdit(ref_date_parts[0] if len(ref_date_parts) == 3 else str(today.year))
-        self.ed_ref_month = QLineEdit(ref_date_parts[1] if len(ref_date_parts) == 3 else f"{today.month:02d}")
-        self.ed_ref_day = QLineEdit(ref_date_parts[2] if len(ref_date_parts) == 3 else "")
-        for ed, ph, width in [(self.ed_ref_year, "السنة", 70),
-                              (self.ed_ref_month, "الشهر", 55),
-                              (self.ed_ref_day, "اليوم", 55)]:
-            ed.setPlaceholderText(ph)
-            ed.setMaxLength(4 if ed is self.ed_ref_year else 2)
-            ed.setFixedWidth(width)
-            ed.setAlignment(Qt.AlignCenter)
-        refdate_w = QWidget()
-        refdate_l = QHBoxLayout(refdate_w)
-        refdate_l.setContentsMargins(0, 0, 0, 0)
-        for lbl, ed in [("السنة", self.ed_ref_year), ("الشهر", self.ed_ref_month),
-                        ("اليوم", self.ed_ref_day)]:
-            refdate_l.addWidget(QLabel(lbl))
-            refdate_l.addWidget(ed)
-        refdate_l.addStretch()
-        self.w_ref = refdate_w
-
         self.sp_pages = QSpinBox()
         self.sp_pages.setRange(1, 500)
         self.sp_pages.setValue(row["pages"] if row else (scan_pages or 3))
@@ -542,7 +528,6 @@ class MailDialog(QDialog):
         f.addRow("الموضوع", subject_w)
         f.addRow("الأهمية", self.cmb_imp)
         f.addRow("رقم المراسلة", self.w_refno)
-        f.addRow("تاريخ المراسلة", self.w_ref)
         f.addRow("ملاحظات", self.ed_notes)
         lay.addLayout(f)
 
@@ -613,6 +598,24 @@ class MailDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self._fit_preview()
+        # OCR تلقائي مرة واحدة عند فتح نافذة مراسلة جديدة من مسح/استيراد،
+        # فيملأ الموضوع وتاريخ الإصدار دون ضغط الزر. التعديل يدوي فقط
+        # حتى لا تُكتب فوق بيانات موجودة.
+        if (self.ocr_source and not self.row
+                and not self._ocr_auto_started):
+            self._ocr_auto_started = True
+            QTimer.singleShot(0, lambda: self._run_ocr(auto=True))
+
+    def _mark_date_dirty(self, _date):
+        if not self._setting_date:
+            self._date_dirty = True
+
+    def _set_issue_date(self, qdate):
+        self._setting_date = True
+        try:
+            self.dt_recv.setDate(qdate)
+        finally:
+            self._setting_date = False
 
     def thumb_order(self):
         if not self.thumb_strip:
@@ -626,6 +629,7 @@ class MailDialog(QDialog):
     def _open_recipients(self):
         d = RecipientsPopupDialog(self, self._selected_sender_ids)
         if d.exec_() == QDialog.Accepted:
+            self._recipients_dirty = True
             self._selected_sender_ids = d.result_ids()
             self._recipients_category = d.category()
             self._recipients_all = d.is_all()
@@ -695,7 +699,10 @@ class MailDialog(QDialog):
             y = self.dt_recv.date().year()
             self.lbl_num.setText(f"{next_seq(y)} / {y}  (يُمنح تلقائيًا)")
 
-    def _run_ocr(self):
+    def _run_ocr(self, auto=False):
+        if self._ocr_worker is not None and self._ocr_worker.isRunning():
+            return
+        self._ocr_auto_run = auto
         self.b_ocr.setEnabled(False)
         self.b_ocr.setText("جارٍ OCR…")
         self._ocr_worker = _OcrWorker(self.ocr_source)
@@ -704,21 +711,23 @@ class MailDialog(QDialog):
         self._ocr_worker.start()
 
     def _ocr_done(self, text):
+        auto = self._ocr_auto_run
         self.b_ocr.setEnabled(True)
         self.b_ocr.setText("OCR")
         fields = extract_fields(text)
-        if fields.get("subject"):
+        # التلقائي لا يكتب فوق ما حرّره المستخدم أثناء الانتظار؛
+        # اليدوي ضغطة صريحة فيملأ كما كان.
+        if fields.get("subject") and not (auto and self._subject_dirty):
             self.ed_subject.setText(fields["subject"])
         if fields.get("ref_no") and not self.ed_refno_number.text():
             self.ed_refno_number.setText(fields["ref_no"])
-        if fields.get("ref_date"):
-            y, m, d = fields["ref_date"].split("-")
-            self.ed_ref_year.setText(y)
-            self.ed_ref_month.setText(m)
-            self.ed_ref_day.setText(d)
+        if fields.get("ref_date") and not (auto and self._date_dirty):
+            # تاريخ واحد في الواجهة: يملأ تاريخ الإصدار.
+            self._set_issue_date(
+                QDate.fromString(fields["ref_date"], "yyyy-MM-dd"))
         if fields.get("importance"):
             self.cmb_imp.setCurrentText(fields["importance"])
-        if fields.get("sender"):
+        if fields.get("sender") and not (auto and self._recipients_dirty):
             # اقتراح OCR: تُختار فئة الجهة المطابقة وتُؤشَّر وحدها.
             needle = normalize_arabic(fields["sender"])
             for r in senders_by_usage(self._selected_sender_ids):
@@ -726,7 +735,7 @@ class MailDialog(QDialog):
                 if needle and (needle in name or name in needle):
                     self.set_selected_sender_ids([r["id"]])
                     break
-        if not fields.get("subject"):
+        if not fields.get("subject") and not auto:
             excerpt = (text or "").strip()[:600] or "(نص فارغ)"
             QMessageBox.information(
                 self, "OCR",
@@ -734,17 +743,27 @@ class MailDialog(QDialog):
                 + excerpt)
 
     def _ocr_failed(self, message):
+        auto = self._ocr_auto_run
         self.b_ocr.setEnabled(True)
         self.b_ocr.setText("OCR")
-        QMessageBox.warning(self, "OCR", message)
+        if auto:
+            # فشل التلقائي صامت: تلميح على الزر فقط، والضغط يعيد المحاولة.
+            self.b_ocr.setToolTip(
+                "تعذّر OCR التلقائي: " + str(message)
+                + "\nاضغط لإعادة المحاولة يدويًا.")
+        else:
+            QMessageBox.warning(self, "OCR", message)
 
     def _apply_prefill(self):
         p = self.prefill or {}
         ids = p.get("sender_ids") or ([p["sender_id"]] if p.get("sender_id") else [])
         if ids:
+            self._recipients_dirty = True
             self.set_selected_sender_ids(ids)
         if p.get("received_date"):
-            self.dt_recv.setDate(QDate.fromString(p["received_date"], "yyyy-MM-dd"))
+            self._set_issue_date(
+                QDate.fromString(p["received_date"], "yyyy-MM-dd"))
+            self._date_dirty = True   # اختيار صريح: لا يكتبه OCR التلقائي
         if p.get("dept_id"):
             i = self.cmb_dept.findData(p["dept_id"])
             if i >= 0:
@@ -756,16 +775,6 @@ class MailDialog(QDialog):
         if not number:
             return ""
         return f"{number}/{year}" if year else number
-
-    def _ref_date_value(self):
-        day = self.ed_ref_day.text().strip()
-        if not day:
-            return ""
-        try:
-            return date(int(self.ed_ref_year.text()), int(self.ed_ref_month.text()),
-                        int(day)).isoformat()
-        except (TypeError, ValueError):
-            return None
 
     def _duplicate_ref(self):
         """مراسلة سابقة لأي من المرسل إليهم وبالرقم نفسه (تنبيه لا منع)."""
@@ -824,15 +833,6 @@ class MailDialog(QDialog):
                                 "السنة مرتبطة برقم الصادر واسم الملف، ويمكن التعديل داخل السنة نفسها فقط.")
             self.dt_recv.setDate(QDate.fromString(self.row["received_date"], "yyyy-MM-dd"))
             return
-        rd = self._ref_date_value()
-        if rd is None:
-            QMessageBox.warning(self, "تاريخ غير صحيح",
-                                "تحقق من سنة وشهر ويوم تاريخ المراسلة.")
-            return
-        if rd and rd > self.dt_recv.date().toString("yyyy-MM-dd") and QMessageBox.question(
-                self, "تنبيه", "تاريخ المراسلة بعد تاريخ الإصدار، هل أنت متأكد؟",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
         dup = self._duplicate_ref()
         if dup and QMessageBox.question(
                 self, "مراسلة مكررة",
@@ -852,7 +852,8 @@ class MailDialog(QDialog):
             dept_id=self.cmb_dept.currentData(),
             subject=self.ed_subject.text().strip(),
             importance=self.cmb_imp.currentText(),
-            ref_no=self._ref_no_value(), ref_date=self._ref_date_value() or "",
+            ref_no=self._ref_no_value(),
+            ref_date=self.dt_recv.date().toString("yyyy-MM-dd"),
             notes=self.ed_notes.toPlainText().strip(), pages=self.sp_pages.value())
 
 

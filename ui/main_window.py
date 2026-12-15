@@ -76,10 +76,10 @@ class _OcrQueueWorker(QThread):
 
 class MainWindow(QMainWindow):
     COLS = ["الرقم", "تاريخ الإصدار", "رقم المراسلة", "المرسل إليهم",
-            "الموضوع", "تاريخ المراسلة", "الملاحظة"]
+            "الموضوع", "المصلحة المعنية", "الملاحظة"]
     SENDER_COL = 3
     NOTE_COL = 6
-    COLUMN_WIDTHS = [56, 108, 112, 250, 350, 118, 260]
+    COLUMN_WIDTHS = [56, 108, 112, 250, 350, 180, 260]
     # نقطة صغيرة بجانب الموضوع للاستعجال والسرية فقط (العادي بلا علامة)
     IMPORTANCE_DOTS = {"مستعجل": "#D64545", "سري": "#2C2C2A"}
 
@@ -181,7 +181,7 @@ class MainWindow(QMainWindow):
             path += ".csv"
         headers = ["الرقم", "السنة", "تاريخ الإصدار", "المرسل إليهم", "التصنيف",
                    "الموضوع", "المصلحة المعنية", "الأهمية",
-                   "رقم المراسلة", "تاريخ المراسلة",
+                   "رقم المراسلة",
                    "عدد الصفحات", "تاريخ المسح", "الملاحظة", "مسار الملف"]
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
@@ -192,7 +192,7 @@ class MainWindow(QMainWindow):
                         m["seq"], m["year"], m["received_date"],
                         m["senders"] or m["sender"], m["cats"] or m["cat"],
                         m["subject"], m["dept"] or "", m["importance"],
-                        m["ref_no"], m["ref_date"],
+                        m["ref_no"],
                         m["pages"], m["scan_date"], m["notes"], m["rel_path"]])
         except OSError as exc:
             QMessageBox.warning(self, "تعذّر التصدير", str(exc))
@@ -552,7 +552,7 @@ class MainWindow(QMainWindow):
         self.dv = {}
         detail_fields = [("sender", "المرسل إليهم"), ("dept", "المصلحة المعنية"),
                          ("received", "تاريخ الإصدار"), ("subject", "الموضوع"),
-                         ("refno", "رقم المراسلة"), ("refdate", "تاريخ المراسلة"),
+                         ("refno", "رقم المراسلة"),
                          ("notes", "الملاحظة"),
                          ("scan", "تاريخ المسح"), ("path", "مسار الملف")]
         for index, (key, lbl) in enumerate(detail_fields):
@@ -1154,8 +1154,8 @@ class MainWindow(QMainWindow):
         self._load_table()
 
     def _header_section_clicked(self, logical_index):
-        # الترتيب للتواريخ فقط: تاريخ الإصدار وتاريخ المراسلة
-        if logical_index not in (1, 5):
+        # الترتيب لتاريخ الإصدار فقط (تاريخ واحد)
+        if logical_index != 1:
             return
         header = self.table.horizontalHeader()
         if header.sortIndicatorSection() == logical_index:
@@ -1373,9 +1373,8 @@ class MainWindow(QMainWindow):
         t = self.table
         hh = t.horizontalHeader()
         sec, order = hh.sortIndicatorSection(), hh.sortIndicatorOrder()
-        if sec in (1, 5):
-            key = "received_date" if sec == 1 else "ref_date"
-            rows = sorted(rows, key=lambda m: m[key] or "",
+        if sec == 1:
+            rows = sorted(rows, key=lambda m: m["received_date"] or "",
                           reverse=(order == Qt.DescendingOrder))
         # فواصل زمنية عند الترتيب الافتراضي أو حسب تاريخ الإصدار فقط.
         display_rows = []
@@ -1440,7 +1439,7 @@ class MainWindow(QMainWindow):
                 cell(m["ref_no"] or "—", True),
                 cell(m["senders"] or m["sender"], tooltip=m["senders"] or m["sender"]),
                 cell(m["subject"], tooltip=m["subject"]),
-                cell(m["ref_date"] or "—", True),
+                cell(m["dept"] or "—", tooltip=m["dept"] or ""),
                 cell(m["notes"] or "", tooltip=m["notes"] or ""),
             ]
             # رقم الصادر: بارز دائمًا، وأحمر عند فقدان الملف
@@ -1452,7 +1451,7 @@ class MainWindow(QMainWindow):
             for c in (0, self.SENDER_COL):
                 cells[c].setTextAlignment(Qt.AlignCenter)
             # التواريخ بلون هادئ حتى يبقى التركيز على الموضوع
-            for c in (1, 5):
+            for c in (1,):
                 cells[c].setForeground(QBrush(QColor("#5F5E5A")))
             # نقطة استعجال/سرية قبل الموضوع
             icon = self._importance_icon(m["importance"])
@@ -1572,7 +1571,7 @@ class MainWindow(QMainWindow):
             sender=m["senders_with_cat"] or f"{m['sender']} ({m['cat']})",
             dept=m["dept"] or "—",
             received=m["received_date"], subject=m["subject"],
-            refno=m["ref_no"] or "—", refdate=m["ref_date"] or "—",
+            refno=m["ref_no"] or "—",
             notes=m["notes"] or "—", scan=m["scan_date"], path=path_text)
         for k, v in vals.items():
             self.dv[k].setText(v)

@@ -238,7 +238,7 @@ def create_mail(v, pages, writer=None):
                 (year, seq, v["received_date"],
                  datetime.now().strftime("%Y-%m-%d %H:%M"),
                  sender_ids[0], v["dept_id"], v["subject"], v["importance"],
-                 v["ref_no"], v["ref_date"], pages, rel, v["notes"]))
+                 v["ref_no"], v["received_date"], pages, rel, v["notes"]))
             mail_id = cur.lastrowid
             _sync_recipients(c, mail_id, sender_ids)
             c.execute("INSERT INTO counters(year,last_seq) VALUES(?,?) "
@@ -285,7 +285,7 @@ def update_mail(mail_id, v):
                 """UPDATE mail SET received_date=?,sender_id=?,dept_id=?,subject=?,
                    importance=?,ref_no=?,ref_date=?,rel_path=?,notes=? WHERE id=?""",
                 (v["received_date"], sender_ids[0], v["dept_id"], v["subject"],
-                 v["importance"], v["ref_no"], v["ref_date"], rel, v["notes"],
+                 v["importance"], v["ref_no"], v["received_date"], rel, v["notes"],
                  mail_id))
             _sync_recipients(c, mail_id, sender_ids)
     except Exception:

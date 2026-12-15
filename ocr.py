@@ -17,7 +17,13 @@ MONTHS = {
     "أفريل": 4, "أبريل": 4, "ماي": 5, "مايو": 5, "جوان": 6, "يونيو": 6,
     "جويلية": 7, "يوليو": 7, "أوت": 8, "أغسطس": 8, "سبتمبر": 9,
     "أكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
+    "janvier": 1, "février": 2, "fevrier": 2, "mars": 3, "avril": 4,
+    "mai": 5, "juin": 6, "juillet": 7, "août": 8, "aout": 8,
+    "septembre": 9, "octobre": 10, "novembre": 11, "décembre": 12,
+    "decembre": 12,
 }
+
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 
 def tesseract_path():
@@ -146,9 +152,12 @@ def extract_fields(text):
         if m:
             subject = m.group(1)
             # الموضوع قد يمتد لسطر ثانٍ قبل أول فقرة تبدأ بفعل مخاطبة.
-            if i + 1 < len(lines) and not re.match(
-                    r"(يشرفني|أتشرف|اتشرف|أطلب|اطلب|المرسل|إلى|الى|تحية|تنفيذا|تنفيذًا)",
-                    lines[i + 1]):
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if nxt and not re.match(
+                    r"(يشرفني|أتشرف|اتشرف|أطلب|اطلب|المرسل|إلى|الى|تحية|تنفيذا|تنفيذًا|رقم\b)",
+                    nxt) and not re.search(
+                    r"\d{1,2}[/.\-]\d{1,2}[/.\-]20\d\d"
+                    r"|في\s*[:：]?\s*\d", nxt.translate(_DIGITS)):
                 subject += " " + lines[i + 1]
             subject = re.sub(r"^(?:ف|ب)\s*/\s*(?:ي|خ)\s*", "", subject)
             fields["subject"] = _clean(subject)
@@ -177,26 +186,45 @@ def extract_fields(text):
                 fields["ref_no"] = m.group(1)
                 break
 
-    # تاريخ المراسلة من الترويسة فقط، لا من سطر المرجع.
+    # تاريخ الإصدار من الترويسة، لا من سطر المرجع: «بوسعادة في:
+    # 15/12/2026» و«في 15 ديسمبر 2026» و15.12.2026 والأرقام العربية
+    # والفرنسية. إن لم يوجد في الترويسة يُبحث عن «في: تاريخ» في النص.
+    def _valid(year, month, day):
+        try:
+            from datetime import date as _date
+            return _date(year, month, day).isoformat()
+        except ValueError:
+            return None
+
+    def _date_in(ln):
+        ln = ln.translate(_DIGITS)
+        for m in re.finditer(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](20\d\d)", ln):
+            d, mo, y = (int(x) for x in m.groups())
+            if _valid(y, mo, d):
+                return _valid(y, mo, d)
+        for m in re.finditer(r"(20\d\d)[/.-](\d{1,2})[/.-](\d{1,2})", ln):
+            y, mo, d = (int(x) for x in m.groups())
+            if _valid(y, mo, d):
+                return _valid(y, mo, d)
+        for name, month in MONTHS.items():
+            m = re.search(r"(\d{1,2})\s+" + re.escape(name) +
+                          r"\s+(?:سنة\s+)?(20\d\d)", ln, re.IGNORECASE)
+            if m and _valid(int(m.group(2)), month, int(m.group(1))):
+                return _valid(int(m.group(2)), month, int(m.group(1)))
+        return None
+
     for ln in header:
-        m = (re.search(r"(\d{1,2})[/-](\d{1,2})[/-](20\d\d)", ln)
-             or re.search(r"(20\d\d)[/.-](\d{1,2})[/.-](\d{1,2})", ln))
-        if m:
-            g = [int(x) for x in m.groups()]
-            year, month, day = (g if g[0] > 31 else (g[2], g[1], g[0]))
-            if 1 <= month <= 12 and 1 <= day <= 31:
-                fields["ref_date"] = f"{year:04d}-{month:02d}-{day:02d}"
-                break
+        found = _date_in(ln)
+        if found:
+            fields["ref_date"] = found
+            break
     if "ref_date" not in fields:
-        for ln in header:
-            for name, month in MONTHS.items():
-                m = re.search(r"(\d{1,2})\s*" + name + r"\s*(20\d\d)", ln)
-                if m:
-                    fields["ref_date"] = (f"{int(m.group(2)):04d}-{month:02d}-"
-                                          f"{int(m.group(1)):02d}")
+        for ln in lines:
+            if re.search(r"(?:^|\s)في\s*[:：]?", ln):
+                found = _date_in(ln)
+                if found:
+                    fields["ref_date"] = found
                     break
-            if "ref_date" in fields:
-                break
 
     body = "\n".join(lines)
     if re.search(r"مستعجل|عاجل|أهمية بالغة|اهمية بالغة", body):
