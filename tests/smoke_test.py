@@ -239,7 +239,7 @@ def ocr_auto():
         "متابعة المشاريع"
     orig = dlg_module.ocr_file
     calls = []
-    def stub(path):
+    def stub(path, quick=False):
         calls.append(path)
         return ("الموضوع: متابعة دورية للمشاريع\n"
                 "بوسعادة في: 15/12/2026")
@@ -262,7 +262,7 @@ def ocr_auto():
         assert d.b_ocr.isEnabled() and d.b_ocr.text() == "OCR"
         d.reject()
         # تحرير المستخدم أثناء الانتظار لا يُكتب فوقه
-        def slow(path):
+        def slow(path, quick=False):
             time.sleep(0.4)
             return stub(path)
         dlg_module.ocr_file = slow
@@ -291,7 +291,7 @@ def ocr_auto():
         QMessageBox.warning = staticmethod(
             lambda *a, **k: warned.append(a))
         try:
-            dlg_module.ocr_file = lambda path: (_ for _ in ()).throw(
+            dlg_module.ocr_file = lambda path, quick=False: (_ for _ in ()).throw(
                 RuntimeError("no tesseract"))
             d4 = MailDialog(w, ocr_source="page1.png")
             d4.show(); wait_ocr(d4)
@@ -304,6 +304,78 @@ def ocr_auto():
         dlg_module.ocr_file = orig
     return "auto OCR fills subject+issue date, respects edits, edit-mode manual"
 step("ocr auto", ocr_auto)
+def save_not_blocked_by_ocr():
+    # انحدار: الضغط على حفظ أثناء OCR تلقائي عالق لا يجمّد الحفظ،
+    # وإغلاق النافذة لا ينتظر الخيط ولا يلمس نتيجته المتأخرة.
+    import time
+    import ui.dialogs as dlg_module
+    from PyQt5.QtCore import QTimer
+    from pdf_tools import make_placeholder_pdf
+    orig = dlg_module.ocr_file
+    del MailDialog.exec_   # إلغاء محاكاة exec_ من خطوة المسح
+    dlg_module.ocr_file = lambda p, quick=False: (
+        time.sleep(3), "الموضوع: متأخر")[1]
+    try:
+        src = os.path.join(tempfile.mkdtemp(prefix="outmail_src_"), "a.pdf")
+        make_placeholder_pdf(src, 1, "T")
+        def fill(tries=0):
+            for tl in app.topLevelWidgets():
+                if isinstance(tl, MailDialog) and tl.isVisible():
+                    assert tl._ocr_worker and tl._ocr_worker.isRunning()
+                    tl.set_selected_sender_ids(
+                        [repository.senders_by_usage()[0]["id"]])
+                    tl.ed_subject.setText("حفظ أثناء OCR عالق")
+                    tl._ok()
+                    return
+            if tries < 50:
+                QTimer.singleShot(100, lambda: fill(tries + 1))
+        QTimer.singleShot(300, fill)
+        t0 = time.time()
+        w._import_files([src])
+        elapsed = time.time() - t0
+        assert elapsed < 2.5, f"save blocked {elapsed:.1f}s"
+        assert any(r["subject"] == "حفظ أثناء OCR عالق"
+                   for r in repository.query_mails())
+    finally:
+        dlg_module.ocr_file = orig
+    # تحجيم OCR: لا تكبير 2× لصورة 200dpi
+    import ocr as ocr_module
+    from PIL import Image
+    img_path = os.path.join(tempfile.mkdtemp(prefix="outmail_img_"), "p.png")
+    Image.new("L", (1654, 2339), 255).save(img_path)
+    tmp = ocr_module._preprocess(img_path)
+    try:
+        with Image.open(tmp) as im:
+            assert im.width <= 2200, im.width
+    finally:
+        os.remove(tmp)
+    # quick: مرور Tesseract واحد وصفحة أولى فقط
+    calls = []
+    orig_run = ocr_module._run_tesseract
+    orig_path = ocr_module.tesseract_path
+    ocr_module._run_tesseract = lambda exe, p, psm: (
+        calls.append(psm), "نص بلا سطر")[1]
+    ocr_module.tesseract_path = lambda: "tesseract"
+    try:
+        ocr_module.ocr_file(img_path, quick=True)
+        assert calls == [6], calls
+    finally:
+        ocr_module._run_tesseract = orig_run
+        ocr_module.tesseract_path = orig_path
+    # كاتب PDF لا يحجز القاعدة: كتابة أخرى تنجح أثناء الكتابة
+    from database import db as _db
+    def writer(path, seq, year):
+        with _db() as c:
+            c.execute("INSERT INTO settings(key,value) VALUES('probe','1') "
+                      "ON CONFLICT(key) DO UPDATE SET value='1'")
+        make_placeholder_pdf(path, 1, "T")
+    sid = repository.senders_by_usage()[0]["id"]
+    v = dict(received_date="2026-12-15", sender_id=sid, sender_ids=[sid],
+             dept_id=None, subject="كاتب لا يحجز القاعدة", importance="عادي",
+             ref_no="", ref_date="", notes="")
+    assert repository.create_mail(v, 1, writer=writer)
+    return "save <2.5s with stuck OCR, preprocess capped, quick=1 pass"
+step("save not blocked by OCR", save_not_blocked_by_ocr)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)

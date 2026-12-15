@@ -223,14 +223,17 @@ def create_mail(v, pages, writer=None):
     with db() as c:
         sender = c.execute("SELECT name,folder_name FROM senders WHERE id=?",
                            (sender_ids[0],)).fetchone()
-        folder_name = sender["folder_name"] or safe_name(sender["name"])
-        rel = unique_rel(rel_path_for(folder_name, year, seq, v["subject"]))
-        fp = full_path(rel)
-        try:
-            if writer:
-                writer(fp, seq, year)
-            else:
-                make_placeholder_pdf(fp, pages, f"Sample Mail {seq}-{year}")
+    folder_name = sender["folder_name"] or safe_name(sender["name"])
+    rel = unique_rel(rel_path_for(folder_name, year, seq, v["subject"]))
+    fp = full_path(rel)
+    # كتابة PDF قبل فتح معاملة القاعدة: إبقاء الاتصال مفتوحًا أثناء
+    # كتابة ملف كبير كان يحجز القاعدة عن طابور OCR الخلفي ويجمّد الحفظ.
+    try:
+        if writer:
+            writer(fp, seq, year)
+        else:
+            make_placeholder_pdf(fp, pages, f"Sample Mail {seq}-{year}")
+        with db() as c:
             cur = c.execute(
                 """INSERT INTO mail(year,seq,received_date,scan_date,sender_id,dept_id,
                    subject,importance,ref_no,ref_date,pages,rel_path,notes)
@@ -244,14 +247,14 @@ def create_mail(v, pages, writer=None):
             c.execute("INSERT INTO counters(year,last_seq) VALUES(?,?) "
                       "ON CONFLICT(year) DO UPDATE SET last_seq=MAX(last_seq,excluded.last_seq)",
                       (year, seq))
-        except Exception:
-            if os.path.exists(fp):
-                try:
-                    os.remove(fp)
-                except OSError:
-                    pass
-            raise
-        return mail_id
+    except Exception:
+        if os.path.exists(fp):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+        raise
+    return mail_id
 
 
 def update_mail(mail_id, v):

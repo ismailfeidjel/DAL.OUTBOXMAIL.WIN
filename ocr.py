@@ -60,9 +60,14 @@ def _preprocess(path):
         img = Image.open(path).convert("L")
     except Exception:
         return None
-    if img.width < 2400:
-        scale = max(2, 2400 // max(1, img.width))
-        img = img.resize((img.width * scale, img.height * scale),
+    # عرض مستهدف ~2200px (≈265dpi لـA4): تكبير صورة 200dpi إلى الضعف
+    # (3300px) كان يجعل Tesseract بطيئًا جدًا ويخنق الواجهة عند الحفظ.
+    target = 2200
+    if img.width > target:
+        img = img.resize((target, max(1, img.height * target // img.width)),
+                         Image.LANCZOS)
+    elif img.width < 1600:
+        img = img.resize((target, max(1, img.height * target // img.width)),
                          Image.LANCZOS)
     img = ImageOps.autocontrast(img)
     fd, tmp = tempfile.mkstemp(suffix=".png")
@@ -77,16 +82,19 @@ def _run_tesseract(exe, path, psm):
     tessdata = os.path.join(os.path.dirname(os.path.abspath(exe)), "tessdata")
     if os.path.isdir(tessdata):
         cmd += ["--tessdata-dir", tessdata]
-    out = subprocess.run(
-        cmd, capture_output=True, timeout=180,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # أولوية منخفضة على Windows حتى لا يخنق Tesseract واجهة البرنامج
+    # (خصوصًا مع OCR التلقائي وطابور OCR الخلفي معًا عند الحفظ).
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+    out = subprocess.run(cmd, capture_output=True, timeout=120,
+                         creationflags=flags)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.decode("utf-8", "replace").strip()
                            or "فشل OCR")
     return out.stdout.decode("utf-8", "replace").strip()
 
 
-def _ocr_image(path):
+def _ocr_image(path, quick=False):
     exe = tesseract_path()
     if not exe:
         raise RuntimeError(
@@ -95,7 +103,9 @@ def _ocr_image(path):
     try:
         text = _run_tesseract(exe, tmp or path, 6)
         # إن لم يظهر سطر موضوع، جرّب تقسيم صفحة مختلفًا قبل الاستسلام.
-        if not extract_fields(text).get("subject"):
+        # quick (OCR التلقائي في نافذة الحفظ): مرور واحد فقط حتى لا
+        # يطول العمل في الخلفية أثناء تعبئة النموذج والحفظ.
+        if not quick and not extract_fields(text).get("subject"):
             alt = _run_tesseract(exe, tmp or path, 4)
             if extract_fields(alt).get("subject") or len(alt) > len(text):
                 text = alt
@@ -105,21 +115,23 @@ def _ocr_image(path):
             os.remove(tmp)
 
 
-def ocr_file(path, rotation=0):
-    """نص ملف PDF (كل الصفحات) أو صورة واحدة."""
+def ocr_file(path, rotation=0, quick=False):
+    """نص ملف PDF (كل الصفحات) أو صورة واحدة.
+    quick: الصفحة الأولى فقط ومرور Tesseract واحد (لاقتراح الحقول)."""
     if not path.lower().endswith(".pdf"):
-        return _ocr_image(path)
+        return _ocr_image(path, quick=quick)
     if not FITZ_OK:
         raise RuntimeError("PyMuPDF غير مثبت، لا يمكن قراءة صفحات PDF.")
     texts = []
     with fitz.open(path) as doc:
-        for page in doc:
-            pix = page.get_pixmap(dpi=300)
+        pages = [doc.load_page(0)] if quick and doc.page_count else doc
+        for page in pages:
+            pix = page.get_pixmap(dpi=250 if quick else 300)
             fd, tmp = tempfile.mkstemp(suffix=".png")
             os.close(fd)
             try:
                 pix.save(tmp)
-                texts.append(_ocr_image(tmp))
+                texts.append(_ocr_image(tmp, quick=quick))
             finally:
                 os.remove(tmp)
     return "\n".join(t for t in texts if t)

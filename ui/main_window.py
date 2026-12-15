@@ -1601,7 +1601,11 @@ class MainWindow(QMainWindow):
 
     def _scan_saved(self, mail_id):
         self._scan_saved_count = getattr(self, "_scan_saved_count", 0) + 1
-        self._refresh_all(mail_id or self.current_id)
+        # التحديث الكامل (جدول/معاينة/قرص/طابور OCR) مؤجل لما بعد
+        # عودة مكدس الحفظ داخل نافذة المسح المشروطة، حتى لا يبدو
+        # الضغط على حفظ مجمّدًا وهو يعيد بناء الواجهة كلها.
+        keep = mail_id or self.current_id
+        QTimer.singleShot(0, lambda: self._refresh_all(keep))
 
     def closeEvent(self, event):
         worker = getattr(self, "_ocr_worker", None)
@@ -1620,7 +1624,7 @@ class MainWindow(QMainWindow):
         if not ocr_available():
             return
         self._ocr_worker = _OcrQueueWorker(self)
-        self._ocr_worker.start()
+        self._ocr_worker.start(QThread.LowPriority)
 
     def _refresh_all(self, keep=None):
         self._start_ocr_queue()

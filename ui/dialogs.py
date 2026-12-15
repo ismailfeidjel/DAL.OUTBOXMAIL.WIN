@@ -126,6 +126,9 @@ class DeptDialog(QDialog):
                     notes=self.ed_notes.text().strip())
 
 
+_live_ocr_workers = set()   # يبقي خيوط OCR حية حتى تنتهي، ولو أُغلقت النافذة
+
+
 class _OcrWorker(QThread):
     done = pyqtSignal(str)
     failed = pyqtSignal(str)
@@ -136,7 +139,9 @@ class _OcrWorker(QThread):
 
     def run(self):
         try:
-            self.done.emit(ocr_file(self.path))
+            # quick: صفحة أولى ومرور واحد — اقتراح حقول فقط،
+            # حتى لا ينافس الحفظ وطابور OCR الخلفي على المعالج.
+            self.done.emit(ocr_file(self.path, quick=True))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -705,10 +710,29 @@ class MailDialog(QDialog):
         self._ocr_auto_run = auto
         self.b_ocr.setEnabled(False)
         self.b_ocr.setText("جارٍ OCR…")
-        self._ocr_worker = _OcrWorker(self.ocr_source)
-        self._ocr_worker.done.connect(self._ocr_done)
-        self._ocr_worker.failed.connect(self._ocr_failed)
-        self._ocr_worker.start()
+        worker = _OcrWorker(self.ocr_source)
+        self._ocr_worker = worker
+        # الخيط يعيش مستقلًا عن النافذة: الحفظ/الإغلاق أثناء OCR لا
+        # ينتظره ولا يُتلف خيطًا يعمل، ونتيجته المتأخرة تُهمل (done()).
+        _live_ocr_workers.add(worker)
+        worker.finished.connect(
+            lambda w=worker: _live_ocr_workers.discard(w))
+        worker.done.connect(self._ocr_done)
+        worker.failed.connect(self._ocr_failed)
+        worker.start()
+
+    def done(self, result):
+        # فصل نتيجة OCR المتأخرة قبل الإغلاق: لا لمس لعناصر نافذة
+        # أُغلقت، ولا انتظار للخيط عند الضغط على حفظ.
+        worker = self._ocr_worker
+        if worker is not None:
+            for signal, slot in ((worker.done, self._ocr_done),
+                                 (worker.failed, self._ocr_failed)):
+                try:
+                    signal.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+        super().done(result)
 
     def _ocr_done(self, text):
         auto = self._ocr_auto_run
