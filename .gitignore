@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.env
+config.json
+*.db
+*.sqlite*
+*.pdf
+*.zip
+بريد_وارد_تجريبي/
+النسخ الاحتياطي/

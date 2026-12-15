@@ -1,0 +1,5 @@
+PyQt5
+Pillow
+pywin32      # Windows فقط: الاتصال بالماسح عبر WIA
+PyMuPDF      # معاينة PDF وإضافة الصفحات
+openpyxl     # اختياري: استيراد المرسل إليهم من Excel
