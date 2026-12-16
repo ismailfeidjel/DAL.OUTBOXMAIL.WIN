@@ -442,6 +442,70 @@ def ocr_new_only_no_background():
     assert len(rows) == 236 and time.time() - t0 < 2.5
     return "no background OCR queue, new w/o text skipped, save fast"
 step("ocr new only, no background queue", ocr_new_only_no_background)
+def edit_does_not_move_file():
+    # انحدار: rel_path مخزن بـ \، وقسمة update_mail كانت على / فقط،
+    # فصار المسار كله اسم مجلد ونُقل PDF عند كل تعديل ولو بلا تغيير:
+    # A\2026\1-2026-test.pdf -> A_2026_1-2026-test.pdf\2026\...
+    from database import db as _db
+    old_root = paths.ROOT
+    new_root = tempfile.mkdtemp(prefix="outmail_editpath_")
+    try:
+        paths.setup_paths(new_root); database.init_db()
+        sid = repository.add_sender(dict(
+            name="A", category="أخرى", address="", phone="", notes=""))
+        sid2 = repository.add_sender(dict(
+            name="B", category="أخرى", address="", phone="", notes=""))
+        def insert(seq, rel, subject):
+            fp = paths.full_path(rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, "wb") as f:
+                f.write(b"%PDF-1.4 test")
+            with _db() as c:
+                mid = c.execute(
+                    "INSERT INTO mail(year,seq,received_date,scan_date,"
+                    "sender_id,subject,importance,ref_no,ref_date,pages,"
+                    "rel_path,notes) VALUES(2026,?,'2026-01-01',"
+                    "'2026-01-01',?,?,'عادي','','2026-01-01',1,?,'')",
+                    (seq, sid, subject, rel)).lastrowid
+                c.execute("INSERT INTO mail_recipients(mail_id,sender_id) "
+                          "VALUES(?,?)", (mid, sid))
+            return mid
+        def values(subject, primary=sid):
+            return dict(received_date="2026-01-01", sender_id=primary,
+                        sender_ids=[primary], dept_id=None, subject=subject,
+                        importance="عادي", ref_no="", ref_date="", notes="")
+        rel = r"A\2026\1-2026-test.pdf"
+        mid = insert(1, rel, "test")
+        # unique_rel عند التصادم يبقى داخل المجلد نفسه
+        assert paths.unique_rel(rel) == r"A\2026\1-2026-test_2.pdf"
+        # تعديل بلا أي تغيير: لا نقل ولا مجلد مشوّه
+        repository.update_mail(mid, values("test"))
+        assert repository.get_mail(mid)["rel_path"] == rel
+        assert os.path.exists(paths.full_path(rel))
+        assert not any(n.startswith("A_2026") for n in os.listdir(new_root)), \
+            os.listdir(new_root)
+        # تغيير الموضوع: إعادة تسمية داخل A\2026 فقط
+        repository.update_mail(mid, values("test2"))
+        rel2 = r"A\2026\1-2026-test2.pdf"
+        assert repository.get_mail(mid)["rel_path"] == rel2
+        assert os.path.exists(paths.full_path(rel2))
+        assert not os.path.exists(paths.full_path(rel))
+        # تغيير المرسل الرئيسي لا ينقل الملف
+        repository.update_mail(mid, values("test2", primary=sid2))
+        assert repository.get_mail(mid)["rel_path"] == rel2
+        assert os.path.exists(paths.full_path(rel2))
+        # صيغة / الأمامية: تبقى في مجلدها (تُطبَّع إلى \ دون تشويه)
+        mid3 = insert(2, "B/2026/2-2026-test.pdf", "test")
+        repository.update_mail(mid3, values("test"))
+        rel3 = repository.get_mail(mid3)["rel_path"]
+        assert rel3 == r"B\2026\2-2026-test.pdf", rel3
+        assert os.path.exists(paths.full_path(rel3))
+        assert not any(n.startswith("B_2026") for n in os.listdir(new_root))
+        return "no-change edit keeps A\\2026\\1-2026-test.pdf in place"
+    finally:
+        paths.setup_paths(old_root)
+        shutil.rmtree(new_root, ignore_errors=True)
+step("edit does not move file (backslash rel_path)", edit_does_not_move_file)
 print("FAILED STEPS:", fails or "none")
 shutil.rmtree(paths.ROOT, ignore_errors=True)
 sys.exit(1 if fails else 0)

@@ -275,10 +275,15 @@ def update_mail(mail_id, v):
             raise ValueError("المراسلة غير موجودة أو موجودة في سلة المحذوفات.")
     rel = old["rel_path"]
     moved_from = moved_to = None
-    folder_part = re.split(r"[\/]+", rel or "")[0] if rel else ""
+    # المسارات المخزنة بـ \ (rel_path_for)؛ القسمة على الفاصلين معًا
+    # وإلا صار المسار كله اسم مجلد ونُقل الملف عند كل تعديل.
+    folder_part = re.split(r"[\\/]+", rel or "")[0] if rel else ""
     new_rel = rel_path_for(folder_part, old["year"], old["seq"], v["subject"]) \
         if folder_part else rel
-    if new_rel != rel:
+    if new_rel != rel and re.split(r"[\\/]+", new_rel or "") == \
+            re.split(r"[\\/]+", rel or ""):
+        rel = new_rel          # اختلاف فاصل فقط: نفس الملف، تطبيع بلا نقل
+    elif new_rel != rel:
         op = full_path(rel)
         if os.path.exists(op):
             target = unique_rel(new_rel)
@@ -439,7 +444,8 @@ def trash_mail(mail_id, now=None):
     if row["deleted_at"]:
         return row
     original_rel = row["rel_path"]
-    trash_name = f"{row['seq']}-{row['year']}-{os.path.basename(original_rel.replace('/', chr(92)))}"
+    trash_name = (f"{row['seq']}-{row['year']}-"
+                  f"{re.split(r'[\\/]+', original_rel or '')[-1]}")
     trash_rel = unique_rel("\\".join(("المحذوفات", trash_name)))
     source, target = full_path(original_rel), full_path(trash_rel)
     moved = False

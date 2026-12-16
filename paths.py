@@ -116,7 +116,9 @@ def rel_path_for(folder_name, year, seq, subject):
 
 def unique_rel(rel):
     """إن وُجد ملف بالاسم نفسه يُضاف _2 ولا يُستبدل القديم أبدًا."""
-    folder, filename = os.path.split(rel.replace("/", "\\"))
+    # قسمة على الفاصلين معًا: os.path.split لا يرى \ خارج Windows.
+    parts = re.split(r"[\\/]+", rel or "")
+    folder, filename = "\\".join(parts[:-1]), parts[-1]
     stem, ext = os.path.splitext(filename)
     cand, n = rel, 2
     while os.path.exists(full_path(cand)):
